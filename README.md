@@ -1,0 +1,75 @@
+# Fluxlite
+
+A lightweight, native desktop client for [Fluxer](https://fluxer.app), written in Rust.
+
+The official desktop app is React running inside Electron, which means it ships a whole
+Chromium browser and uses browser-level amounts of RAM. Fluxlite talks to the same Fluxer
+API and gateway directly, and draws its UI with [egui](https://github.com/emilk/egui) on
+OpenGL - no browser engine, no JavaScript.
+
+The status bar shows Fluxlite's live RAM use, so you can compare it with the official app
+yourself.
+
+## Features
+
+- Sign in with email/username + password, including two-factor (authenticator app or
+  backup code) and Fluxer's "approve this new location" email step
+- Fluxer's login anti-bot check (ALTCHA proof-of-work) is solved automatically - nothing to click
+- Or sign in by pasting a session token
+- Works with fluxer.app or any self-hosted instance (uses `/.well-known/fluxer` discovery)
+- Servers, categories, text channels, DMs and group DMs
+- Live messages over the gateway, with auto-reconnect and session resume
+- Send, reply, edit, delete and copy messages (right-click a message)
+- Typing indicators, unread markers, mentions shown as names, code blocks, clickable links,
+  attachments as links, embed summaries
+
+### Why the RAM stays low
+
+- Native UI, only redrawn when something changes
+- One background network thread (single-threaded async runtime)
+- Message history is capped (300 per channel, 12 channels cached); older history is
+  re-fetched on demand instead of piling up
+- No images are decoded - avatars are drawn as coloured initials
+
+### Not supported (yet)
+
+Voice/video, uploading files, reactions, emoji/image rendering, notifications, server
+settings and moderation tools. Use the official app or web client for those.
+
+## Download
+
+Every push builds Windows, Linux and macOS binaries in GitHub Actions
+(Actions tab -> latest run -> Artifacts). Pushing a tag like `v0.1.0` also publishes them
+as a GitHub Release.
+
+On macOS the binary isn't signed, so right-click -> Open the first time.
+
+## Building it yourself
+
+```sh
+cargo build --release
+```
+
+Linux needs: `libxkbcommon-dev libgl1-mesa-dev libwayland-dev libx11-dev` (and the xcb dev packages).
+
+## Signing in with a token
+
+If password login doesn't work for your account (for example passkey-only accounts), sign
+in to the Fluxer web app, open your browser's developer tools, and copy the `Authorization`
+header from any request to the API (it starts with `flx_`). Paste it into
+"Sign in with a token instead". Treat this token like a password.
+
+## Where your data goes
+
+Fluxlite only talks to the Fluxer instance you sign in to. If "Remember me" is ticked, your
+session token is saved in plain text in your config folder (`fluxlite/config.json` under
+`%APPDATA%`, `~/.config` or `~/Library/Application Support`). Logging out deletes it.
+
+## Disclaimer
+
+Fluxlite is an unofficial third-party client and isn't affiliated with Fluxer Platform AB.
+Using third-party clients is at your own risk - check Fluxer's terms of service.
+
+## License
+
+MIT

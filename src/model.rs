@@ -1,0 +1,278 @@
+//! Lightweight data model. Everything is parsed tolerantly from `serde_json::Value`
+//! so that fields Fluxer adds or omits never crash the client.
+
+use serde_json::Value;
+
+pub const CH_GUILD_TEXT: i64 = 0;
+pub const CH_DM: i64 = 1;
+pub const CH_GUILD_VOICE: i64 = 2;
+pub const CH_GROUP_DM: i64 = 3;
+pub const CH_CATEGORY: i64 = 4;
+pub const CH_ANNOUNCEMENT: i64 = 5;
+pub const CH_STAGE: i64 = 13;
+pub const CH_NOTES: i64 = 999;
+
+#[derive(Clone, Debug, Default)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub display: Option<String>,
+}
+
+impl User {
+    pub fn name(&self) -> &str {
+        match &self.display {
+            Some(d) if !d.is_empty() => d,
+            _ if !self.username.is_empty() => &self.username,
+            _ => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Channel {
+    pub id: String,
+    pub kind: i64,
+    pub guild_id: Option<String>,
+    pub name: String,
+    pub position: i64,
+    pub parent_id: Option<String>,
+    pub last_message_id: Option<String>,
+    pub recipients: Vec<User>,
+}
+
+impl Channel {
+    pub fn is_text(&self) -> bool {
+        matches!(
+            self.kind,
+            CH_GUILD_TEXT | CH_ANNOUNCEMENT | CH_DM | CH_GROUP_DM | CH_NOTES
+        )
+    }
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, CH_GUILD_VOICE | CH_STAGE)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Guild {
+    pub id: String,
+    pub name: String,
+    /// `None` means "this update didn't include channels, keep the ones we have".
+    pub channels: Option<Vec<Channel>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub filename: String,
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplyPreview {
+    pub author: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    pub author: User,
+    pub nick: Option<String>,
+    pub content: String,
+    pub timestamp: String,
+    pub edited: bool,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<String>,
+    pub reply: Option<ReplyPreview>,
+    pub nonce: Option<String>,
+    pub has_content: bool,
+    // local-only state
+    pub pending: bool,
+    pub failed: bool,
+}
+
+impl Message {
+    pub fn author_name(&self) -> &str {
+        match &self.nick {
+            Some(n) if !n.is_empty() => n,
+            _ => self.author.name(),
+        }
+    }
+}
+
+/// Read a field as a string, accepting both JSON strings and numbers (snowflakes).
+pub fn s(v: &Value, k: &str) -> Option<String> {
+    match v.get(k)? {
+        Value::String(x) => Some(x.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+pub fn parse_user(v: &Value) -> User {
+    if let Value::String(id) = v {
+        return User {
+            id: id.clone(),
+            ..Default::default()
+        };
+    }
+    User {
+        id: s(v, "id").unwrap_or_default(),
+        username: s(v, "username").unwrap_or_default(),
+        display: s(v, "global_name").filter(|x| !x.is_empty()),
+    }
+}
+
+pub fn parse_channel(v: &Value, guild_id: Option<&str>) -> Option<Channel> {
+    let id = s(v, "id")?;
+    let mut recipients: Vec<User> = v
+        .get("recipients")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(parse_user).collect())
+        .unwrap_or_default();
+    if recipients.is_empty() {
+        if let Some(ids) = v.get("recipient_ids").and_then(Value::as_array) {
+            recipients = ids.iter().map(parse_user).collect();
+        }
+    }
+    Some(Channel {
+        id,
+        kind: v.get("type").and_then(Value::as_i64).unwrap_or(0),
+        guild_id: s(v, "guild_id").or_else(|| guild_id.map(str::to_string)),
+        name: s(v, "name").unwrap_or_default(),
+        position: v.get("position").and_then(Value::as_i64).unwrap_or(0),
+        parent_id: s(v, "parent_id"),
+        last_message_id: s(v, "last_message_id"),
+        recipients,
+    })
+}
+
+/// Parse a guild object, returning the guild plus any member users it carried.
+pub fn parse_guild(v: &Value) -> Option<(Guild, Vec<User>)> {
+    let id = s(v, "id")?;
+    let props = v.get("properties").unwrap_or(v);
+    let name = s(props, "name")
+        .or_else(|| s(v, "name"))
+        .unwrap_or_else(|| "Unnamed server".into());
+    let channels = v.get("channels").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(|c| parse_channel(c, Some(&id)))
+            .collect::<Vec<_>>()
+    });
+    let users = v
+        .get("members")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.get("user"))
+                .map(parse_user)
+                .filter(|u| !u.id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((Guild { id, name, channels }, users))
+}
+
+pub fn parse_message(v: &Value) -> Option<Message> {
+    let id = s(v, "id")?;
+    let channel_id = s(v, "channel_id")?;
+    let attachments = v
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some(Attachment {
+                        filename: s(x, "filename").unwrap_or_else(|| "file".into()),
+                        url: s(x, "url").or_else(|| s(x, "proxy_url"))?,
+                        size: x.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let embeds = v
+        .get("embeds")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    let title = s(e, "title");
+                    let desc = s(e, "description");
+                    match (title, desc) {
+                        (Some(t), Some(d)) => Some(format!("{t} - {}", truncate(&d, 200))),
+                        (Some(t), None) => Some(t),
+                        (None, Some(d)) => Some(truncate(&d, 200)),
+                        (None, None) => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reply = v
+        .get("referenced_message")
+        .filter(|r| r.is_object())
+        .map(|r| ReplyPreview {
+            author: r
+                .get("author")
+                .map(parse_user)
+                .unwrap_or_default()
+                .name()
+                .to_string(),
+            snippet: truncate(&s(r, "content").unwrap_or_default().replace('\n', " "), 90),
+        });
+    let content = s(v, "content");
+    Some(Message {
+        id,
+        channel_id,
+        author: v.get("author").map(parse_user).unwrap_or_default(),
+        nick: v.get("member").and_then(|m| s(m, "nick")),
+        has_content: content.is_some(),
+        content: content.unwrap_or_default(),
+        timestamp: s(v, "timestamp").unwrap_or_default(),
+        edited: v
+            .get("edited_timestamp")
+            .map(|e| !e.is_null())
+            .unwrap_or(false),
+        attachments,
+        embeds,
+        reply,
+        nonce: s(v, "nonce"),
+        pending: false,
+        failed: false,
+    })
+}
+
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Snowflakes compare numerically; fall back to length+lexical for odd values.
+pub fn snowflake_key(id: &Option<String>) -> (usize, String) {
+    match id {
+        Some(x) => (x.len(), x.clone()),
+        None => (0, String::new()),
+    }
+}
+
+/// Recursively look for a key anywhere in a JSON value.
+pub fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => {
+            if let Some(x) = m.get(key) {
+                return Some(x);
+            }
+            m.values().find_map(|x| find_key(x, key))
+        }
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}

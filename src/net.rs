@@ -1,0 +1,995 @@
+//! All networking runs on one background thread with a single-threaded tokio
+//! runtime (one OS thread instead of one per CPU core). The UI talks to it
+//! through channels, so the UI never blocks on the network.
+
+use crate::model::*;
+use base64::Engine;
+use eframe::egui;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, Method};
+use serde_json::{json, Map, Value};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout, Instant};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+const UA: &str = concat!(
+    "Fluxlite/",
+    env!("CARGO_PKG_VERSION"),
+    " (native Rust client)"
+);
+
+// ---------------------------------------------------------------- messages
+
+pub enum Cmd {
+    Login {
+        instance: String,
+        login: String,
+        password: String,
+        remember: bool,
+    },
+    Mfa {
+        code: String,
+    },
+    TokenLogin {
+        instance: String,
+        token: String,
+        remember: bool,
+    },
+    LoadMessages {
+        channel_id: String,
+        before: Option<String>,
+    },
+    Send {
+        channel_id: String,
+        content: String,
+        nonce: String,
+        reply_to: Option<String>,
+    },
+    Edit {
+        channel_id: String,
+        message_id: String,
+        content: String,
+    },
+    Delete {
+        channel_id: String,
+        message_id: String,
+    },
+    Typing {
+        channel_id: String,
+    },
+    Logout,
+}
+
+pub enum Ev {
+    LoginBusy(String),
+    LoginError(String),
+    NeedMfa,
+    WaitingIp,
+    LoggedIn {
+        instance: String,
+        token: String,
+        remember: bool,
+    },
+    GatewayStatus(String, bool),
+    Ready {
+        me: User,
+        guilds: Vec<Guild>,
+        dms: Vec<Channel>,
+        users: Vec<User>,
+    },
+    GuildUpsert {
+        guild: Guild,
+        users: Vec<User>,
+    },
+    GuildRemove(String),
+    ChannelUpsert(Channel),
+    ChannelRemove {
+        id: String,
+    },
+    History {
+        channel_id: String,
+        messages: Vec<Message>,
+        older: bool,
+        reached_start: bool,
+    },
+    HistoryFailed {
+        channel_id: String,
+        error: String,
+    },
+    MessageNew(Message),
+    MessageEdited(Message),
+    MessageGone {
+        channel_id: String,
+        ids: Vec<String>,
+    },
+    SendFailed {
+        channel_id: String,
+        nonce: String,
+        error: String,
+    },
+    Typing {
+        channel_id: String,
+        user_id: String,
+        name: Option<String>,
+    },
+    Toast(String),
+    SessionExpired,
+}
+
+#[derive(Clone)]
+pub struct Out {
+    tx: mpsc::Sender<Ev>,
+    ctx: egui::Context,
+}
+
+impl Out {
+    fn send(&self, ev: Ev) {
+        let _ = self.tx.send(ev);
+        self.ctx.request_repaint();
+    }
+}
+
+pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let out = Out { tx: ev_tx, ctx };
+    std::thread::Builder::new()
+        .name("fluxlite-net".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to start network runtime");
+            rt.block_on(run(cmd_rx, out));
+        })
+        .expect("failed to spawn network thread");
+    (cmd_tx, ev_rx)
+}
+
+// ---------------------------------------------------------------- HTTP
+
+#[derive(Clone)]
+struct Endpoints {
+    api: String,
+    gateway: String,
+}
+
+#[derive(Clone)]
+struct Api {
+    http: Client,
+    base: String,
+    token: String,
+}
+
+impl Api {
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+        for _ in 0..3 {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}/v1{}", self.base, path))
+                .header("Authorization", self.token.as_str());
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("Network error: {e}"))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let v: Value = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
+            };
+            if status.is_success() {
+                return Ok(v);
+            }
+            if status.as_u16() == 429 {
+                let wait = v.get("retry_after").and_then(Value::as_f64).unwrap_or(1.0);
+                sleep(Duration::from_millis(
+                    (wait * 1000.0).clamp(250.0, 10_000.0) as u64,
+                ))
+                .await;
+                continue;
+            }
+            if status.as_u16() == 401 {
+                return Err("UNAUTHORIZED".into());
+            }
+            return Err(error_text(&v, status));
+        }
+        Err("Rate limited, try again in a moment".into())
+    }
+}
+
+fn error_text(v: &Value, status: reqwest::StatusCode) -> String {
+    s(v, "message")
+        .or_else(|| s(v, "code"))
+        .unwrap_or_else(|| format!("Server returned {status}"))
+}
+
+fn client_props() -> String {
+    let props = json!({ "os": std::env::consts::OS, "browser": "Fluxlite", "device": "desktop" });
+    base64::engine::general_purpose::STANDARD.encode(props.to_string())
+}
+
+fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+async fn discover(http: &Client, instance: &str) -> Result<Endpoints, String> {
+    let inst = instance.trim().trim_end_matches('/');
+    let inst = if inst.is_empty() { "fluxer.app" } else { inst };
+    let base = if inst.starts_with("http://") || inst.starts_with("https://") {
+        inst.to_string()
+    } else {
+        format!("https://{inst}")
+    };
+    let host = base.split("://").nth(1).unwrap_or(inst).to_string();
+    let candidates = [
+        format!("{base}/.well-known/fluxer"),
+        format!("https://api.{host}/.well-known/fluxer"),
+        format!("https://web.{host}/.well-known/fluxer"),
+    ];
+    for url in candidates {
+        let Ok(Ok(resp)) = timeout(Duration::from_secs(10), http.get(&url).send()).await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            continue;
+        };
+        let e = &v["endpoints"];
+        let api = e["api_public"]
+            .as_str()
+            .or(e["api"].as_str())
+            .or(e["api_client"].as_str());
+        if let (Some(api), Some(gw)) = (api, e["gateway"].as_str()) {
+            let api = api
+                .trim_end_matches('/')
+                .trim_end_matches("/v1")
+                .to_string();
+            return Ok(Endpoints {
+                api,
+                gateway: gw.to_string(),
+            });
+        }
+    }
+    Err(format!(
+        "Couldn't find a Fluxer server at \"{inst}\". Check the instance address."
+    ))
+}
+
+// ---------------------------------------------------------------- main loop
+
+#[derive(Clone)]
+struct PendingMfa {
+    ep: Endpoints,
+    ticket: String,
+    instance: String,
+    remember: bool,
+}
+
+enum Internal {
+    Authed {
+        ep: Endpoints,
+        token: String,
+        instance: String,
+        remember: bool,
+    },
+    Mfa(PendingMfa),
+}
+
+struct Session {
+    api: Api,
+    stop: watch::Sender<bool>,
+}
+
+async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
+    let http = Client::builder()
+        .user_agent(UA)
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .expect("http client");
+    let (itx, mut irx) = unbounded_channel::<Internal>();
+    let mut pending_mfa: Option<PendingMfa> = None;
+    let mut session: Option<Session> = None;
+
+    loop {
+        tokio::select! {
+            internal = irx.recv() => match internal {
+                Some(Internal::Mfa(p)) => pending_mfa = Some(p),
+                Some(Internal::Authed { ep, token, instance, remember }) => {
+                    pending_mfa = None;
+                    let api = Api { http: http.clone(), base: ep.api.clone(), token: token.clone() };
+                    match api.call(Method::GET, "/users/@me", None).await {
+                        Ok(_) => {
+                            out.send(Ev::LoggedIn { instance, token: token.clone(), remember });
+                            let (stop_tx, stop_rx) = watch::channel(false);
+                            tokio::spawn(gateway(ep.gateway.clone(), token, out.clone(), stop_rx));
+                            if let Some(old) = session.replace(Session { api, stop: stop_tx }) {
+                                let _ = old.stop.send(true);
+                            }
+                        }
+                        Err(e) if e == "UNAUTHORIZED" => out.send(Ev::SessionExpired),
+                        Err(e) => out.send(Ev::LoginError(e)),
+                    }
+                }
+                None => {}
+            },
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return };
+                handle_cmd(cmd, &http, &out, &itx, &mut pending_mfa, &mut session);
+            }
+        }
+    }
+}
+
+fn handle_cmd(
+    cmd: Cmd,
+    http: &Client,
+    out: &Out,
+    itx: &UnboundedSender<Internal>,
+    pending_mfa: &mut Option<PendingMfa>,
+    session: &mut Option<Session>,
+) {
+    match cmd {
+        Cmd::Login {
+            instance,
+            login,
+            password,
+            remember,
+        } => {
+            tokio::spawn(login_task(
+                http.clone(),
+                instance,
+                login,
+                password,
+                remember,
+                out.clone(),
+                itx.clone(),
+            ));
+        }
+        Cmd::TokenLogin {
+            instance,
+            token,
+            remember,
+        } => {
+            let (http, out, itx) = (http.clone(), out.clone(), itx.clone());
+            tokio::spawn(async move {
+                out.send(Ev::LoginBusy("Connecting…".into()));
+                match discover(&http, &instance).await {
+                    Ok(ep) => {
+                        let token = token.trim().trim_start_matches("Bearer ").to_string();
+                        let _ = itx.send(Internal::Authed {
+                            ep,
+                            token,
+                            instance,
+                            remember,
+                        });
+                    }
+                    Err(e) => out.send(Ev::LoginError(e)),
+                }
+            });
+        }
+        Cmd::Mfa { code } => {
+            let Some(p) = pending_mfa.clone() else {
+                out.send(Ev::LoginError("Sign-in expired, start again".into()));
+                return;
+            };
+            let (http, out, itx) = (http.clone(), out.clone(), itx.clone());
+            tokio::spawn(async move {
+                out.send(Ev::LoginBusy("Checking code…".into()));
+                let body = json!({ "code": code.trim().replace(' ', ""), "ticket": p.ticket });
+                let resp = http
+                    .post(format!("{}/v1/auth/login/mfa/totp", p.ep.api))
+                    .header("X-Fluxer-Client-Properties", client_props())
+                    .json(&body)
+                    .send()
+                    .await;
+                match resp {
+                    Ok(r) => {
+                        let status = r.status();
+                        let v: Value = r.json().await.unwrap_or(Value::Null);
+                        match s(&v, "token") {
+                            Some(token) if status.is_success() => {
+                                let _ = itx.send(Internal::Authed {
+                                    ep: p.ep,
+                                    token,
+                                    instance: p.instance,
+                                    remember: p.remember,
+                                });
+                            }
+                            _ => out.send(Ev::LoginError(error_text(&v, status))),
+                        }
+                    }
+                    Err(e) => out.send(Ev::LoginError(format!("Network error: {e}"))),
+                }
+            });
+        }
+        Cmd::Logout => {
+            if let Some(s) = session.take() {
+                let _ = s.stop.send(true);
+            }
+            *pending_mfa = None;
+        }
+        other => {
+            let Some(sess) = session.as_ref() else { return };
+            tokio::spawn(api_task(sess.api.clone(), other, out.clone()));
+        }
+    }
+}
+
+async fn api_task(api: Api, cmd: Cmd, out: Out) {
+    match cmd {
+        Cmd::LoadMessages { channel_id, before } => {
+            let path = match &before {
+                Some(b) => format!("/channels/{channel_id}/messages?limit=50&before={b}"),
+                None => format!("/channels/{channel_id}/messages?limit=50"),
+            };
+            match api.call(Method::GET, &path, None).await {
+                Ok(v) => {
+                    let mut messages: Vec<Message> = v
+                        .as_array()
+                        .map(|a| a.iter().filter_map(parse_message).collect())
+                        .unwrap_or_default();
+                    let reached_start = messages.len() < 50;
+                    messages.reverse(); // API is newest-first; we store oldest-first
+                    out.send(Ev::History {
+                        channel_id,
+                        messages,
+                        older: before.is_some(),
+                        reached_start,
+                    });
+                }
+                Err(e) => out.send(Ev::HistoryFailed {
+                    channel_id,
+                    error: e,
+                }),
+            }
+        }
+        Cmd::Send {
+            channel_id,
+            content,
+            nonce,
+            reply_to,
+        } => {
+            let mut body = Map::new();
+            body.insert("content".into(), Value::String(content));
+            body.insert("nonce".into(), Value::String(nonce.clone()));
+            if let Some(mid) = reply_to {
+                body.insert(
+                    "message_reference".into(),
+                    json!({ "message_id": mid, "channel_id": channel_id }),
+                );
+            }
+            let path = format!("/channels/{channel_id}/messages");
+            match api
+                .call(Method::POST, &path, Some(Value::Object(body)))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(mut m) = parse_message(&v) {
+                        m.nonce = Some(nonce);
+                        out.send(Ev::MessageNew(m));
+                    }
+                }
+                Err(error) => out.send(Ev::SendFailed {
+                    channel_id,
+                    nonce,
+                    error,
+                }),
+            }
+        }
+        Cmd::Edit {
+            channel_id,
+            message_id,
+            content,
+        } => {
+            let path = format!("/channels/{channel_id}/messages/{message_id}");
+            match api
+                .call(Method::PATCH, &path, Some(json!({ "content": content })))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(m) = parse_message(&v) {
+                        out.send(Ev::MessageEdited(m));
+                    }
+                }
+                Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {e}"))),
+            }
+        }
+        Cmd::Delete {
+            channel_id,
+            message_id,
+        } => {
+            let path = format!("/channels/{channel_id}/messages/{message_id}");
+            match api.call(Method::DELETE, &path, None).await {
+                Ok(_) => out.send(Ev::MessageGone {
+                    channel_id,
+                    ids: vec![message_id],
+                }),
+                Err(e) => out.send(Ev::Toast(format!("Couldn't delete: {e}"))),
+            }
+        }
+        Cmd::Typing { channel_id } => {
+            let _ = api
+                .call(
+                    Method::POST,
+                    &format!("/channels/{channel_id}/typing"),
+                    None,
+                )
+                .await;
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- login
+
+async fn login_task(
+    http: Client,
+    instance: String,
+    login: String,
+    password: String,
+    remember: bool,
+    out: Out,
+    itx: UnboundedSender<Internal>,
+) {
+    out.send(Ev::LoginBusy("Finding server…".into()));
+    let ep = match discover(&http, &instance).await {
+        Ok(e) => e,
+        Err(e) => return out.send(Ev::LoginError(e)),
+    };
+    let mut body = Map::new();
+    let field = if login.contains('@') {
+        "email"
+    } else {
+        "login"
+    };
+    body.insert(field.into(), Value::String(login.trim().to_string()));
+    body.insert("password".into(), Value::String(password));
+    let body = Value::Object(body);
+
+    let mut captcha: Option<String> = None;
+    for _attempt in 0..4 {
+        out.send(Ev::LoginBusy("Signing in…".into()));
+        let mut req = http
+            .post(format!("{}/v1/auth/login", ep.api))
+            .header("X-Fluxer-Client-Properties", client_props())
+            .json(&body);
+        if let Some(c) = captcha.take() {
+            req = req.header("X-Captcha-Token", c);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return out.send(Ev::LoginError(format!("Network error: {e}"))),
+        };
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+
+        if status.is_success() {
+            return finish_login(v, ep, instance, remember, &out, &itx);
+        }
+
+        let code = s(&v, "code").unwrap_or_default();
+        if let Some(challenge) = find_key(&v, "altcha_challenge").cloned() {
+            out.send(Ev::LoginBusy(
+                "Solving anti-bot check (no clicking needed)…".into(),
+            ));
+            match tokio::task::spawn_blocking(move || crate::captcha::solve(&challenge)).await {
+                Ok(Ok(token)) => {
+                    captcha = Some(token);
+                    continue;
+                }
+                Ok(Err(e)) => return out.send(Ev::LoginError(e)),
+                Err(e) => return out.send(Ev::LoginError(format!("Captcha solver crashed: {e}"))),
+            }
+        }
+        if code == "IP_AUTHORIZATION_REQUIRED" {
+            let Some(ticket) = find_key(&v, "ticket")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return out.send(Ev::LoginError(
+                    "New location sign-in needs approval, but no ticket was given".into(),
+                ));
+            };
+            out.send(Ev::WaitingIp);
+            match poll_ip(&http, &ep, &ticket).await {
+                Ok(Some(v)) => return finish_login(v, ep, instance, remember, &out, &itx),
+                Ok(None) => continue, // approved without a token: just log in again
+                Err(e) => return out.send(Ev::LoginError(e)),
+            }
+        }
+        return out.send(Ev::LoginError(error_text(&v, status)));
+    }
+    out.send(Ev::LoginError(
+        "Sign-in didn't go through after several tries".into(),
+    ));
+}
+
+fn finish_login(
+    v: Value,
+    ep: Endpoints,
+    instance: String,
+    remember: bool,
+    out: &Out,
+    itx: &UnboundedSender<Internal>,
+) {
+    if v.get("mfa").and_then(Value::as_bool) == Some(true) {
+        let Some(ticket) = s(&v, "ticket") else {
+            return out.send(Ev::LoginError(
+                "Two-factor required but no ticket was returned".into(),
+            ));
+        };
+        let totp_ok = v.get("totp").and_then(Value::as_bool).unwrap_or(true)
+            || v.get("backup_codes")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if !totp_ok {
+            return out.send(Ev::LoginError(
+                "This account only allows passkey sign-in. Sign in with a token instead (see README).".into(),
+            ));
+        }
+        let _ = itx.send(Internal::Mfa(PendingMfa {
+            ep,
+            ticket,
+            instance,
+            remember,
+        }));
+        return out.send(Ev::NeedMfa);
+    }
+    match s(&v, "token") {
+        Some(token) => {
+            let _ = itx.send(Internal::Authed {
+                ep,
+                token,
+                instance,
+                remember,
+            });
+        }
+        None => out.send(Ev::LoginError("Unexpected sign-in response".into())),
+    }
+}
+
+/// Wait for the user to click the "approve new location" link Fluxer emailed them.
+async fn poll_ip(http: &Client, ep: &Endpoints, ticket: &str) -> Result<Option<Value>, String> {
+    let url = format!(
+        "{}/v1/auth/ip-authorization/poll?ticket={}",
+        ep.api,
+        url_encode(ticket)
+    );
+    for _ in 0..300 {
+        sleep(Duration::from_secs(3)).await;
+        let Ok(resp) = http.get(&url).send().await else {
+            continue;
+        };
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if status.as_u16() == 400 {
+            return Err("The approval link expired. Try signing in again.".into());
+        }
+        if status.is_success() {
+            if v.get("token").is_some() || v.get("mfa").is_some() {
+                return Ok(Some(v));
+            }
+            if v.get("completed").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
+            }
+        }
+    }
+    Err("Timed out waiting for approval".into())
+}
+
+// ---------------------------------------------------------------- gateway
+
+enum Outcome {
+    Stopped,
+    Fatal(String),
+    Reconnect { fresh: bool },
+}
+
+struct GwState {
+    session_id: Option<String>,
+    seq: Option<u64>,
+    backoff: u64,
+}
+
+fn gateway_url(base: &str) -> String {
+    if base.contains("v=") {
+        base.to_string()
+    } else if base.contains('?') {
+        format!("{base}&v=1&encoding=json")
+    } else {
+        format!("{}/?v=1&encoding=json", base.trim_end_matches('/'))
+    }
+}
+
+async fn gateway(base: String, token: String, out: Out, mut stop: watch::Receiver<bool>) {
+    let url = gateway_url(&base);
+    let mut st = GwState {
+        session_id: None,
+        seq: None,
+        backoff: 1,
+    };
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        out.send(Ev::GatewayStatus("Connecting…".into(), false));
+        match gateway_once(&url, &token, &out, &mut stop, &mut st).await {
+            Outcome::Stopped => return,
+            Outcome::Fatal(msg) => {
+                out.send(Ev::GatewayStatus(msg, false));
+                out.send(Ev::SessionExpired);
+                return;
+            }
+            Outcome::Reconnect { fresh } => {
+                if fresh {
+                    st.session_id = None;
+                    st.seq = None;
+                }
+            }
+        }
+        out.send(Ev::GatewayStatus(
+            format!("Disconnected - retrying in {}s", st.backoff),
+            false,
+        ));
+        tokio::select! {
+            _ = sleep(Duration::from_secs(st.backoff)) => {}
+            _ = stop.changed() => return,
+        }
+        st.backoff = (st.backoff * 2).min(30);
+    }
+}
+
+async fn gateway_once(
+    url: &str,
+    token: &str,
+    out: &Out,
+    stop: &mut watch::Receiver<bool>,
+    st: &mut GwState,
+) -> Outcome {
+    let ws = match timeout(
+        Duration::from_secs(20),
+        tokio_tungstenite::connect_async(url),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        _ => return Outcome::Reconnect { fresh: false },
+    };
+    let (mut write, mut read) = ws.split();
+
+    // Hello
+    let interval_ms = loop {
+        match timeout(Duration::from_secs(20), read.next()).await {
+            Ok(Some(Ok(WsMsg::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["op"].as_i64() == Some(10) {
+                    break v["d"]["heartbeat_interval"].as_u64().unwrap_or(41_250);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => return Outcome::Reconnect { fresh: false },
+        }
+    };
+
+    // Identify or Resume
+    let hello_reply = match (&st.session_id, st.seq) {
+        (Some(sid), Some(seq)) => {
+            json!({ "op": 6, "d": { "token": token, "session_id": sid, "seq": seq } })
+        }
+        _ => json!({
+            "op": 2,
+            "d": {
+                "token": token,
+                "properties": { "os": std::env::consts::OS, "browser": "Fluxlite", "device": "desktop" }
+            }
+        }),
+    };
+    if write
+        .send(WsMsg::Text(hello_reply.to_string()))
+        .await
+        .is_err()
+    {
+        return Outcome::Reconnect { fresh: false };
+    }
+
+    let period = Duration::from_millis(interval_ms.max(1_000));
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
+    let mut acked = true;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if !acked {
+                    return Outcome::Reconnect { fresh: false }; // zombie connection
+                }
+                acked = false;
+                let hb = json!({ "op": 1, "d": st.seq });
+                if write.send(WsMsg::Text(hb.to_string())).await.is_err() {
+                    return Outcome::Reconnect { fresh: false };
+                }
+            }
+            _ = stop.changed() => {
+                let _ = write.send(WsMsg::Close(None)).await;
+                return Outcome::Stopped;
+            }
+            msg = read.next() => match msg {
+                Some(Ok(WsMsg::Text(t))) => {
+                    let Ok(mut v) = serde_json::from_str::<Value>(&t) else { continue };
+                    if let Some(seq) = v.get("s").and_then(Value::as_u64) {
+                        st.seq = Some(seq);
+                    }
+                    match v.get("op").and_then(Value::as_i64) {
+                        Some(0) => {
+                            let name = s(&v, "t").unwrap_or_default();
+                            let d = v.get_mut("d").map(Value::take).unwrap_or(Value::Null);
+                            if name == "READY" {
+                                st.session_id = s(&d, "session_id");
+                                st.backoff = 1;
+                                out.send(Ev::GatewayStatus("Connected".into(), true));
+                            } else if name == "RESUMED" {
+                                st.backoff = 1;
+                                out.send(Ev::GatewayStatus("Connected".into(), true));
+                            }
+                            dispatch(&name, &d, out);
+                        }
+                        Some(1) => {
+                            let hb = json!({ "op": 1, "d": st.seq });
+                            if write.send(WsMsg::Text(hb.to_string())).await.is_err() {
+                                return Outcome::Reconnect { fresh: false };
+                            }
+                        }
+                        Some(7) => return Outcome::Reconnect { fresh: false },
+                        Some(9) => return Outcome::Reconnect { fresh: true },
+                        Some(11) => acked = true,
+                        _ => {}
+                    }
+                }
+                Some(Ok(WsMsg::Close(frame))) => {
+                    let code = frame.map(|f| u16::from(f.code)).unwrap_or(1000);
+                    return match code {
+                        4004 => Outcome::Fatal("Your session was signed out. Please sign in again.".into()),
+                        4010 | 4011 | 4012 => Outcome::Fatal(format!("Gateway refused the connection (code {code})")),
+                        4007 | 4009 => Outcome::Reconnect { fresh: true },
+                        _ => Outcome::Reconnect { fresh: false },
+                    };
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return Outcome::Reconnect { fresh: false },
+            }
+        }
+    }
+}
+
+fn dispatch(name: &str, d: &Value, out: &Out) {
+    match name {
+        "READY" => {
+            let me = d.get("user").map(parse_user).unwrap_or_default();
+            let mut users: Vec<User> = d
+                .get("users")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(parse_user).collect())
+                .unwrap_or_default();
+            let mut guilds = Vec::new();
+            if let Some(arr) = d.get("guilds").and_then(Value::as_array) {
+                for g in arr {
+                    if g.get("unavailable").and_then(Value::as_bool) == Some(true) {
+                        continue; // full data arrives in GUILD_CREATE
+                    }
+                    if let Some((guild, mut members)) = parse_guild(g) {
+                        guilds.push(guild);
+                        users.append(&mut members);
+                    }
+                }
+            }
+            let dms = d
+                .get("private_channels")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|c| parse_channel(c, None)).collect())
+                .unwrap_or_default();
+            out.send(Ev::Ready {
+                me,
+                guilds,
+                dms,
+                users,
+            });
+        }
+        "GUILD_CREATE" | "GUILD_UPDATE" | "GUILD_SYNC" => {
+            if d.get("unavailable").and_then(Value::as_bool) == Some(true) {
+                return;
+            }
+            if let Some((guild, users)) = parse_guild(d) {
+                out.send(Ev::GuildUpsert { guild, users });
+            }
+        }
+        "GUILD_DELETE" => {
+            if let Some(id) = s(d, "id") {
+                out.send(Ev::GuildRemove(id));
+            }
+        }
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
+            if let Some(c) = parse_channel(d, None) {
+                out.send(Ev::ChannelUpsert(c));
+            }
+        }
+        "CHANNEL_UPDATE_BULK" => {
+            let gid = s(d, "guild_id");
+            for c in d
+                .get("channels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(c) = parse_channel(c, gid.as_deref()) {
+                    out.send(Ev::ChannelUpsert(c));
+                }
+            }
+        }
+        "CHANNEL_DELETE" => {
+            if let Some(id) = s(d, "id") {
+                out.send(Ev::ChannelRemove { id });
+            }
+        }
+        "MESSAGE_CREATE" => {
+            if let Some(m) = parse_message(d) {
+                out.send(Ev::MessageNew(m));
+            }
+        }
+        "MESSAGE_UPDATE" => {
+            if let Some(m) = parse_message(d) {
+                out.send(Ev::MessageEdited(m));
+            }
+        }
+        "MESSAGE_DELETE" => {
+            if let (Some(id), Some(channel_id)) = (s(d, "id"), s(d, "channel_id")) {
+                out.send(Ev::MessageGone {
+                    channel_id,
+                    ids: vec![id],
+                });
+            }
+        }
+        "MESSAGE_DELETE_BULK" => {
+            if let Some(channel_id) = s(d, "channel_id") {
+                let ids = d
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.send(Ev::MessageGone { channel_id, ids });
+            }
+        }
+        "TYPING_START" => {
+            if let (Some(channel_id), Some(user_id)) = (s(d, "channel_id"), s(d, "user_id")) {
+                let name = d.get("member").and_then(|m| {
+                    s(m, "nick").or_else(|| m.get("user").map(|u| parse_user(u).name().to_string()))
+                });
+                out.send(Ev::Typing {
+                    channel_id,
+                    user_id,
+                    name,
+                });
+            }
+        }
+        _ => {}
+    }
+}
