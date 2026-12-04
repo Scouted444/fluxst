@@ -6,6 +6,8 @@ mod captcha;
 mod config;
 mod model;
 mod net;
+mod settings;
+mod theme;
 
 use eframe::egui;
 

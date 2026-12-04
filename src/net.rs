@@ -8,7 +8,7 @@ use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method};
 use serde_json::{json, Map, Value};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
@@ -60,7 +60,94 @@ pub enum Cmd {
     Typing {
         channel_id: String,
     },
+    FetchAccount,
+    SetStatus(String),
+    Account {
+        action: AccountAction,
+        proof: Option<SudoProof>,
+    },
     Logout,
+}
+
+/// Account changes from the settings screen.
+#[derive(Clone, Debug)]
+pub enum AccountAction {
+    /// display name, pronouns, bio, accent colour, avatar - no extra verification
+    UpdateProfile(Map<String, Value>),
+    ChangeUsername(String),
+    ChangePassword {
+        current: String,
+        new: String,
+    },
+    EmailStart,
+    EmailVerifyOriginal {
+        ticket: String,
+        code: String,
+    },
+    EmailRequestNew {
+        ticket: String,
+        new_email: String,
+        original_proof: String,
+    },
+    EmailVerifyNew {
+        ticket: String,
+        code: String,
+        original_proof: String,
+    },
+    EmailApply {
+        email_token: String,
+    },
+    SudoEmailCode,
+    Disable,
+    Delete {
+        delete_messages: bool,
+    },
+}
+
+impl AccountAction {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            AccountAction::UpdateProfile(_) => "update your profile",
+            AccountAction::ChangeUsername(_) => "change your username",
+            AccountAction::ChangePassword { .. } => "change your password",
+            AccountAction::EmailApply { .. } => "change your email",
+            AccountAction::Disable => "disable your account",
+            AccountAction::Delete { .. } => "delete your account",
+            _ => "make this change",
+        }
+    }
+}
+
+/// Proof that it's really you, for sensitive changes ("sudo mode").
+#[derive(Clone, Debug)]
+pub enum SudoProof {
+    Password(String),
+    Totp(String),
+    EmailCode { ticket: String, code: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SudoMethods {
+    pub password: bool,
+    pub totp: bool,
+    pub email_code: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum EmailStep {
+    Started {
+        ticket: String,
+        require_original: bool,
+        original_email: String,
+        original_proof: Option<String>,
+    },
+    OriginalVerified {
+        original_proof: String,
+    },
+    NewCodeSent,
+    NewVerified {
+        email_token: String,
+    },
 }
 
 pub enum Ev {
@@ -79,6 +166,7 @@ pub enum Ev {
         guilds: Vec<Guild>,
         dms: Vec<Channel>,
         users: Vec<User>,
+        status: Option<String>,
     },
     GuildUpsert {
         guild: Guild,
@@ -117,6 +205,22 @@ pub enum Ev {
     },
     Toast(String),
     SessionExpired,
+    // account / settings
+    Account(AccountInfo),
+    MeUpdated(User),
+    StatusChanged(String),
+    AccountOk(String),
+    AccountError(String),
+    SudoRequired {
+        action: AccountAction,
+        methods: SudoMethods,
+    },
+    SudoEmailSent {
+        ticket: String,
+    },
+    EmailFlow(EmailStep),
+    TokenRotated(String),
+    AccountGone(String),
 }
 
 #[derive(Clone)]
@@ -157,28 +261,64 @@ struct Endpoints {
     gateway: String,
 }
 
+#[derive(Debug)]
+struct ApiErr {
+    status: u16,
+    code: String,
+    message: String,
+    body: Value,
+}
+
+impl ApiErr {
+    fn net(e: impl std::fmt::Display) -> Self {
+        ApiErr {
+            status: 0,
+            code: "NETWORK".into(),
+            message: format!("Network error: {e}"),
+            body: Value::Null,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Api {
     http: Client,
     base: String,
     token: String,
+    /// X-Fluxer-Sudo-Mode-JWT from the last verification, valid ~5 minutes.
+    sudo: Arc<Mutex<Option<(String, std::time::Instant)>>>,
 }
 
 impl Api {
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, ApiErr> {
         for _ in 0..3 {
             let mut req = self
                 .http
                 .request(method.clone(), format!("{}/v1{}", self.base, path))
                 .header("Authorization", self.token.as_str());
+            let sudo = self
+                .sudo
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(270));
+            if let Some((jwt, _)) = sudo {
+                req = req.header("X-Fluxer-Sudo-Mode-JWT", jwt);
+            }
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("Network error: {e}"))?;
+            let resp = req.send().await.map_err(ApiErr::net)?;
             let status = resp.status();
+            if let Some(jwt) = resp
+                .headers()
+                .get("x-fluxer-sudo-mode-jwt")
+                .and_then(|h| h.to_str().ok())
+            {
+                if let Ok(mut g) = self.sudo.lock() {
+                    *g = Some((jwt.to_string(), std::time::Instant::now()));
+                }
+            }
             let text = resp.text().await.unwrap_or_default();
             let v: Value = if text.trim().is_empty() {
                 Value::Null
@@ -196,17 +336,36 @@ impl Api {
                 .await;
                 continue;
             }
-            if status.as_u16() == 401 {
-                return Err("UNAUTHORIZED".into());
-            }
-            return Err(error_text(&v, status));
+            let code = if status.as_u16() == 401 {
+                "UNAUTHORIZED".to_string()
+            } else {
+                s(&v, "code").unwrap_or_default()
+            };
+            return Err(ApiErr {
+                status: status.as_u16(),
+                code,
+                message: error_text(&v, status),
+                body: v,
+            });
         }
-        Err("Rate limited, try again in a moment".into())
+        Err(ApiErr {
+            status: 429,
+            code: "RATE_LIMITED".into(),
+            message: "Rate limited, try again in a moment".into(),
+            body: Value::Null,
+        })
     }
 }
 
 fn error_text(v: &Value, status: reqwest::StatusCode) -> String {
-    s(v, "message")
+    // Prefer a field-level error message (e.g. "username: already taken") when present.
+    let field = v
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .and_then(|a| a.first())
+        .and_then(|e| s(e, "message"));
+    field
+        .or_else(|| s(v, "message"))
         .or_else(|| s(v, "code"))
         .unwrap_or_else(|| format!("Server returned {status}"))
 }
@@ -290,11 +449,24 @@ enum Internal {
         remember: bool,
     },
     Mfa(PendingMfa),
+    TokenRotated(String),
 }
 
 struct Session {
     api: Api,
+    gateway_url: String,
     stop: watch::Sender<bool>,
+}
+
+fn start_gateway(url: &str, token: &str, out: &Out) -> watch::Sender<bool> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(gateway(
+        url.to_string(),
+        token.to_string(),
+        out.clone(),
+        stop_rx,
+    ));
+    stop_tx
 }
 
 async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
@@ -313,18 +485,27 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
                 Some(Internal::Mfa(p)) => pending_mfa = Some(p),
                 Some(Internal::Authed { ep, token, instance, remember }) => {
                     pending_mfa = None;
-                    let api = Api { http: http.clone(), base: ep.api.clone(), token: token.clone() };
+                    let api = Api { http: http.clone(), base: ep.api.clone(), token: token.clone(), sudo: Arc::default() };
                     match api.call(Method::GET, "/users/@me", None).await {
-                        Ok(_) => {
+                        Ok(me) => {
                             out.send(Ev::LoggedIn { instance, token: token.clone(), remember });
-                            let (stop_tx, stop_rx) = watch::channel(false);
-                            tokio::spawn(gateway(ep.gateway.clone(), token, out.clone(), stop_rx));
-                            if let Some(old) = session.replace(Session { api, stop: stop_tx }) {
+                            out.send(Ev::Account(parse_account(&me)));
+                            let stop = start_gateway(&ep.gateway, &token, &out);
+                            if let Some(old) = session.replace(Session { api, gateway_url: ep.gateway.clone(), stop }) {
                                 let _ = old.stop.send(true);
                             }
                         }
-                        Err(e) if e == "UNAUTHORIZED" => out.send(Ev::SessionExpired),
-                        Err(e) => out.send(Ev::LoginError(e)),
+                        Err(e) if e.code == "UNAUTHORIZED" => out.send(Ev::SessionExpired),
+                        Err(e) => out.send(Ev::LoginError(e.message)),
+                    }
+                }
+                Some(Internal::TokenRotated(token)) => {
+                    // A password change signs out every session and hands us a new token.
+                    if let Some(sess) = session.as_mut() {
+                        let _ = sess.stop.send(true);
+                        sess.api.token = token.clone();
+                        sess.stop = start_gateway(&sess.gateway_url, &token, &out);
+                        out.send(Ev::TokenRotated(token));
                     }
                 }
                 None => {}
@@ -425,6 +606,16 @@ fn handle_cmd(
             }
             *pending_mfa = None;
         }
+        Cmd::Account { action, proof } => {
+            let Some(sess) = session.as_ref() else { return };
+            tokio::spawn(account_task(
+                sess.api.clone(),
+                action,
+                proof,
+                out.clone(),
+                itx.clone(),
+            ));
+        }
         other => {
             let Some(sess) = session.as_ref() else { return };
             tokio::spawn(api_task(sess.api.clone(), other, out.clone()));
@@ -456,7 +647,7 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 }
                 Err(e) => out.send(Ev::HistoryFailed {
                     channel_id,
-                    error: e,
+                    error: e.message,
                 }),
             }
         }
@@ -486,10 +677,10 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                         out.send(Ev::MessageNew(m));
                     }
                 }
-                Err(error) => out.send(Ev::SendFailed {
+                Err(e) => out.send(Ev::SendFailed {
                     channel_id,
                     nonce,
-                    error,
+                    error: e.message,
                 }),
             }
         }
@@ -508,7 +699,7 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                         out.send(Ev::MessageEdited(m));
                     }
                 }
-                Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {e}"))),
+                Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {}", e.message))),
             }
         }
         Cmd::Delete {
@@ -521,7 +712,7 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                     channel_id,
                     ids: vec![message_id],
                 }),
-                Err(e) => out.send(Ev::Toast(format!("Couldn't delete: {e}"))),
+                Err(e) => out.send(Ev::Toast(format!("Couldn't delete: {}", e.message))),
             }
         }
         Cmd::Typing { channel_id } => {
@@ -533,7 +724,229 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 )
                 .await;
         }
+        Cmd::FetchAccount => match api.call(Method::GET, "/users/@me", None).await {
+            Ok(v) => out.send(Ev::Account(parse_account(&v))),
+            Err(e) => out.send(Ev::AccountError(e.message)),
+        },
+        Cmd::SetStatus(status) => {
+            match api
+                .call(
+                    Method::PATCH,
+                    "/users/@me/settings",
+                    Some(json!({ "status": status })),
+                )
+                .await
+            {
+                Ok(v) => out.send(Ev::StatusChanged(s(&v, "status").unwrap_or(status))),
+                Err(e) => out.send(Ev::Toast(format!("Couldn't change status: {}", e.message))),
+            }
+        }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- account
+
+fn add_proof(body: &mut Map<String, Value>, proof: &SudoProof) {
+    match proof {
+        SudoProof::Password(p) => {
+            body.insert("password".into(), Value::String(p.clone()));
+        }
+        SudoProof::Totp(code) => {
+            body.insert("mfa_method".into(), json!("totp"));
+            body.insert(
+                "mfa_code".into(),
+                Value::String(code.trim().replace(' ', "")),
+            );
+        }
+        SudoProof::EmailCode { ticket, code } => {
+            body.insert("mfa_method".into(), json!("email_code"));
+            body.insert("email_code_ticket".into(), Value::String(ticket.clone()));
+            body.insert("email_code".into(), Value::String(code.trim().to_string()));
+        }
+    }
+}
+
+fn sudo_methods(body: &Value) -> SudoMethods {
+    let m = body.get("methods");
+    let has = |k: &str| {
+        m.and_then(|m| m.get(k))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let mut methods = SudoMethods {
+        password: has("password"),
+        totp: has("totp") || has("backup_codes"),
+        email_code: has("email_code"),
+    };
+    if !methods.password && !methods.totp && !methods.email_code {
+        // Unknown shape: offer what usually works.
+        let has_mfa = body
+            .get("has_mfa")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        methods = SudoMethods {
+            password: !has_mfa,
+            totp: has_mfa,
+            email_code: false,
+        };
+    }
+    methods
+}
+
+async fn account_task(
+    api: Api,
+    action: AccountAction,
+    proof: Option<SudoProof>,
+    out: Out,
+    itx: UnboundedSender<Internal>,
+) {
+    use AccountAction as A;
+    let (method, path, body): (Method, &str, Map<String, Value>) = match &action {
+        A::UpdateProfile(fields) => (Method::PATCH, "/users/@me", fields.clone()),
+        A::ChangeUsername(name) => {
+            let mut b = Map::new();
+            b.insert("username".into(), Value::String(name.trim().to_string()));
+            (Method::PATCH, "/users/@me", b)
+        }
+        A::ChangePassword { current, new } => {
+            let mut b = Map::new();
+            b.insert("password".into(), Value::String(current.clone()));
+            b.insert("new_password".into(), Value::String(new.clone()));
+            (Method::PATCH, "/users/@me", b)
+        }
+        A::EmailStart => (Method::POST, "/users/@me/email-change/start", Map::new()),
+        A::EmailVerifyOriginal { ticket, code } => {
+            let b = json!({ "ticket": ticket, "code": code.trim() });
+            (
+                Method::POST,
+                "/users/@me/email-change/verify-original",
+                b.as_object().cloned().unwrap_or_default(),
+            )
+        }
+        A::EmailRequestNew {
+            ticket,
+            new_email,
+            original_proof,
+        } => {
+            let b = json!({ "ticket": ticket, "new_email": new_email.trim(), "original_proof": original_proof });
+            (
+                Method::POST,
+                "/users/@me/email-change/request-new",
+                b.as_object().cloned().unwrap_or_default(),
+            )
+        }
+        A::EmailVerifyNew {
+            ticket,
+            code,
+            original_proof,
+        } => {
+            let b =
+                json!({ "ticket": ticket, "code": code.trim(), "original_proof": original_proof });
+            (
+                Method::POST,
+                "/users/@me/email-change/verify-new",
+                b.as_object().cloned().unwrap_or_default(),
+            )
+        }
+        A::EmailApply { email_token } => {
+            let mut b = Map::new();
+            b.insert("email_token".into(), Value::String(email_token.clone()));
+            (Method::POST, "/users/@me/email-change/apply", b)
+        }
+        A::SudoEmailCode => (Method::POST, "/users/@me/sudo/email-code", Map::new()),
+        A::Disable => (Method::POST, "/users/@me/disable", Map::new()),
+        A::Delete { delete_messages } => {
+            let mut b = Map::new();
+            b.insert("delete_messages".into(), Value::Bool(*delete_messages));
+            (Method::POST, "/users/@me/delete", b)
+        }
+    };
+    let mut body = body;
+    if let Some(p) = &proof {
+        // For a password change the current password doubles as the proof; don't overwrite it.
+        let keep_password =
+            matches!(action, A::ChangePassword { .. }) && matches!(p, SudoProof::Password(_));
+        if !keep_password {
+            add_proof(&mut body, p);
+        }
+    }
+
+    let result = api.call(method, path, Some(Value::Object(body))).await;
+    let v = match result {
+        Ok(v) => v,
+        Err(e)
+            if e.code == "SUDO_MODE_REQUIRED"
+                || (e.status == 403 && e.body.get("methods").is_some()) =>
+        {
+            return out.send(Ev::SudoRequired {
+                action,
+                methods: sudo_methods(&e.body),
+            });
+        }
+        Err(e) if e.code == "UNAUTHORIZED" => return out.send(Ev::SessionExpired),
+        Err(e) => {
+            let msg = match e.code.as_str() {
+                "INVALID_PASSWORD" => "That password isn't right.".to_string(),
+                "INVALID_MFA_CODE" | "INVALID_SIGN_IN_CODE" => "That code isn't right.".to_string(),
+                "TWO_FACTOR_REQUIRED" | "MFA_REQUIRED" => {
+                    "Fluxer requires two-factor authentication for this. Turn it on in the Fluxer web app first.".to_string()
+                }
+                "USER_OWNS_GUILDS" => "You own one or more servers. Transfer or delete them first.".to_string(),
+                "PASSWORD_IS_TOO_COMMON" => "That password has appeared in a data breach - pick another one.".to_string(),
+                "TAG_ALREADY_TAKEN" => "That username is taken.".to_string(),
+                _ => e.message,
+            };
+            return out.send(Ev::AccountError(msg));
+        }
+    };
+
+    match action {
+        A::UpdateProfile(_) | A::ChangeUsername(_) => {
+            out.send(Ev::MeUpdated(parse_user(&v)));
+            out.send(Ev::Account(parse_account(&v)));
+            out.send(Ev::AccountOk("Saved.".into()));
+        }
+        A::ChangePassword { .. } => {
+            if let Some(token) = s(&v, "token") {
+                let _ = itx.send(Internal::TokenRotated(token));
+            }
+            if v.get("username").is_some() {
+                out.send(Ev::Account(parse_account(&v)));
+            }
+            out.send(Ev::AccountOk(
+                "Password changed. Your other devices were signed out.".into(),
+            ));
+        }
+        A::EmailStart => out.send(Ev::EmailFlow(EmailStep::Started {
+            ticket: s(&v, "ticket").unwrap_or_default(),
+            require_original: v
+                .get("require_original")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            original_email: s(&v, "original_email").unwrap_or_default(),
+            original_proof: s(&v, "original_proof"),
+        })),
+        A::EmailVerifyOriginal { .. } => out.send(Ev::EmailFlow(EmailStep::OriginalVerified {
+            original_proof: s(&v, "original_proof").unwrap_or_default(),
+        })),
+        A::EmailRequestNew { .. } => out.send(Ev::EmailFlow(EmailStep::NewCodeSent)),
+        A::EmailVerifyNew { .. } => out.send(Ev::EmailFlow(EmailStep::NewVerified {
+            email_token: s(&v, "email_token").unwrap_or_default(),
+        })),
+        A::EmailApply { .. } => {
+            out.send(Ev::Account(parse_account(&v)));
+            out.send(Ev::AccountOk("Email changed.".into()));
+        }
+        A::SudoEmailCode => out.send(Ev::SudoEmailSent {
+            ticket: s(&v, "ticket").unwrap_or_default(),
+        }),
+        A::Disable => out.send(Ev::AccountGone(
+            "Your account has been disabled. Signing in again re-enables it.".into(),
+        )),
+        A::Delete { .. } => out.send(Ev::AccountGone(
+            "Your account is scheduled for deletion. Signing in before then cancels it.".into(),
+        )),
     }
 }
 
@@ -744,6 +1157,9 @@ async fn gateway(base: String, token: String, out: Out, mut stop: watch::Receive
                 }
             }
         }
+        if *stop.borrow() {
+            return;
+        }
         out.send(Ev::GatewayStatus(
             format!("Disconnected - retrying in {}s", st.backoff),
             false,
@@ -903,12 +1319,24 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|c| parse_channel(c, None)).collect())
                 .unwrap_or_default();
+            let status = d.get("user_settings").and_then(|u| s(u, "status"));
             out.send(Ev::Ready {
                 me,
                 guilds,
                 dms,
                 users,
+                status,
             });
+        }
+        "USER_SETTINGS_UPDATE" => {
+            if let Some(st) = s(d, "status") {
+                out.send(Ev::StatusChanged(st));
+            }
+        }
+        "USER_UPDATE" => {
+            if s(d, "id").is_some() {
+                out.send(Ev::MeUpdated(parse_user(d)));
+            }
         }
         "GUILD_CREATE" | "GUILD_UPDATE" | "GUILD_SYNC" => {
             if d.get("unavailable").and_then(Value::as_bool) == Some(true) {

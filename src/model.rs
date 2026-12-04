@@ -263,6 +263,41 @@ pub fn snowflake_key(id: &Option<String>) -> (usize, String) {
     }
 }
 
+/// The signed-in user's own account, as shown on the My Account / Profile pages.
+#[derive(Clone, Debug, Default)]
+pub struct AccountInfo {
+    pub user: User,
+    pub email: Option<String>,
+    pub verified: bool,
+    pub bio: String,
+    pub pronouns: String,
+    pub accent_color: Option<u32>,
+    pub has_avatar: bool,
+    pub mfa_enabled: bool,
+    pub has_password: bool,
+}
+
+pub fn parse_account(v: &Value) -> AccountInfo {
+    let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    AccountInfo {
+        user: parse_user(v),
+        email: s(v, "email"),
+        verified: b("verified"),
+        bio: s(v, "bio").unwrap_or_default(),
+        pronouns: s(v, "pronouns").unwrap_or_default(),
+        accent_color: v
+            .get("accent_color")
+            .and_then(Value::as_u64)
+            .map(|c| c as u32),
+        has_avatar: v.get("avatar").map(|a| !a.is_null()).unwrap_or(false),
+        mfa_enabled: b("mfa_enabled"),
+        has_password: v
+            .get("has_password")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    }
+}
+
 /// Recursively look for a key anywhere in a JSON value.
 pub fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     match v {

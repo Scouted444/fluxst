@@ -1,21 +1,20 @@
-use crate::config::Config;
+use crate::config::{Config, Prefs};
 use crate::model::*;
-use crate::net::{self, Cmd, Ev};
-use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Vec2};
+use crate::net::{self, AccountAction, Cmd, EmailStep, Ev};
+use crate::settings::{BusyKind, EmailStage, SettingsState, SudoDialog};
+use crate::theme::Palette;
+use eframe::egui::{
+    self, Align2, Color32, FontId, Margin, RichText, Rounding, Sense, Shape, Stroke, Vec2,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// Keep at most this many messages per channel in memory.
-const MAX_MESSAGES_PER_CHANNEL: usize = 300;
-/// Keep message history for at most this many channels; older ones are dropped
-/// and re-fetched if you go back. This is a big part of why RAM stays flat.
-const MAX_CACHED_CHANNELS: usize = 12;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(9);
 
 #[derive(PartialEq)]
-enum Screen {
+pub(crate) enum Screen {
     Login,
     Mfa,
     WaitingIp,
@@ -23,7 +22,7 @@ enum Screen {
 }
 
 #[derive(Default)]
-struct ChannelMessages {
+pub(crate) struct ChannelMessages {
     list: VecDeque<Message>,
     loading: bool,
     reached_start: bool,
@@ -41,10 +40,12 @@ enum MsgAction {
 }
 
 pub struct App {
-    cmd: UnboundedSender<Cmd>,
+    pub(crate) cmd: UnboundedSender<Cmd>,
     ev: Receiver<Ev>,
-    cfg: Config,
-    screen: Screen,
+    pub(crate) cfg: Config,
+    pub(crate) pal: Palette,
+    applied: Option<Prefs>,
+    pub(crate) screen: Screen,
 
     // login form
     instance: String,
@@ -55,10 +56,11 @@ pub struct App {
     remember: bool,
     mfa_code: String,
     busy: Option<String>,
-    login_error: Option<String>,
+    pub(crate) login_error: Option<String>,
 
     // session
-    me: Option<User>,
+    pub(crate) me: Option<User>,
+    pub(crate) status: String,
     users: HashMap<String, User>,
     guilds: Vec<Guild>,
     dms: Vec<Channel>,
@@ -75,19 +77,24 @@ pub struct App {
     last_typing_sent: Option<Instant>,
     nonce_counter: u64,
     gateway_status: (String, bool),
-    ram: Option<usize>,
+    pub(crate) ram: Option<usize>,
     ram_checked: Option<Instant>,
     toast: Option<(String, Instant)>,
+
+    // settings
+    pub(crate) settings_open: bool,
+    pub(crate) st: SettingsState,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.style_mut(|s| {
             s.spacing.item_spacing = Vec2::new(8.0, 4.0);
+            s.spacing.button_padding = Vec2::new(10.0, 5.0);
         });
         let (cmd, ev) = net::spawn(cc.egui_ctx.clone());
         let cfg = Config::load();
+        let pal = Palette::new(cfg.prefs.theme, cfg.prefs.saturation);
         let instance = if cfg.instance.is_empty() {
             "fluxer.app".to_string()
         } else {
@@ -96,6 +103,8 @@ impl App {
         let mut app = Self {
             cmd,
             ev,
+            pal,
+            applied: None,
             screen: Screen::Login,
             instance,
             login: cfg.last_login.clone(),
@@ -107,6 +116,7 @@ impl App {
             busy: None,
             login_error: None,
             me: None,
+            status: "online".into(),
             users: HashMap::new(),
             guilds: Vec::new(),
             dms: Vec::new(),
@@ -126,8 +136,11 @@ impl App {
             ram: None,
             ram_checked: None,
             toast: None,
+            settings_open: false,
+            st: SettingsState::default(),
             cfg,
         };
+        app.apply_prefs(&cc.egui_ctx);
         if let Some(token) = app.cfg.token.clone() {
             app.busy = Some("Signing you back in…".into());
             app.send(Cmd::TokenLogin {
@@ -139,8 +152,31 @@ impl App {
         app
     }
 
-    fn send(&self, cmd: Cmd) {
+    pub(crate) fn send(&self, cmd: Cmd) {
         let _ = self.cmd.send(cmd);
+    }
+
+    /// Re-apply theme and scale when the preferences changed.
+    pub(crate) fn apply_prefs(&mut self, ctx: &egui::Context) {
+        let p = &self.cfg.prefs;
+        let changed = self.applied.as_ref().map(|a| a != p).unwrap_or(true);
+        if !changed {
+            return;
+        }
+        let theme_changed = self
+            .applied
+            .as_ref()
+            .map(|a| a.theme != p.theme || a.saturation != p.saturation)
+            .unwrap_or(true);
+        if theme_changed {
+            self.pal = Palette::new(p.theme, p.saturation);
+            self.pal.apply(ctx);
+        }
+        let scale = p.ui_scale.clamp(0.7, 2.0);
+        if (ctx.zoom_factor() - scale).abs() > 0.001 {
+            ctx.set_zoom_factor(scale);
+        }
+        self.applied = Some(p.clone());
     }
 
     fn user_name(&self, id: &str) -> String {
@@ -247,11 +283,21 @@ impl App {
                     self.cfg.save();
                     self.screen = Screen::Main;
                 }
+                Ev::TokenRotated(token) => {
+                    if self.cfg.token.is_some() {
+                        self.cfg.token = Some(token);
+                        self.cfg.save();
+                    }
+                }
                 Ev::SessionExpired => {
                     self.logout();
                     self.login_error = Some(
                         "Your session expired or was signed out. Please sign in again.".into(),
                     );
+                }
+                Ev::AccountGone(msg) => {
+                    self.logout();
+                    self.login_error = Some(msg);
                 }
                 Ev::GatewayStatus(text, ok) => self.gateway_status = (text, ok),
                 Ev::Ready {
@@ -259,6 +305,7 @@ impl App {
                     guilds,
                     dms,
                     users,
+                    status,
                 } => {
                     self.busy = None;
                     for u in users.iter().chain(std::iter::once(&me)) {
@@ -269,13 +316,14 @@ impl App {
                             self.remember_user(u);
                         }
                     }
+                    if let Some(s) = status {
+                        self.status = s;
+                    }
                     self.me = Some(me);
                     self.dms = dms;
-                    // Keep guilds already received via GUILD_CREATE
                     for g in guilds {
                         self.upsert_guild(g);
                     }
-                    // After a reconnect, refresh the open channel
                     if let Some(ch) = self.selected_channel.clone() {
                         self.messages.remove(&ch);
                         self.open_channel(ch);
@@ -316,6 +364,7 @@ impl App {
                     for m in &messages {
                         self.remember_user(&m.author);
                     }
+                    let max = self.cfg.prefs.max_messages.max(50);
                     let entry = self.messages.entry(channel_id).or_default();
                     entry.loading = false;
                     entry.error = None;
@@ -328,11 +377,10 @@ impl App {
                                 entry.list.push_front(m);
                             }
                         }
-                        while entry.list.len() > MAX_MESSAGES_PER_CHANNEL {
+                        while entry.list.len() > max {
                             entry.list.pop_back();
                         }
                     } else {
-                        // keep any unsent local messages at the end
                         let pending: Vec<Message> = entry
                             .list
                             .drain(..)
@@ -399,6 +447,93 @@ impl App {
                     list.push((user_id, name, Instant::now()));
                 }
                 Ev::Toast(t) => self.toast = Some((t, Instant::now())),
+
+                // ---- settings / account
+                Ev::Account(info) => {
+                    self.remember_user(&info.user);
+                    self.st.set_account(info);
+                }
+                Ev::MeUpdated(u) => {
+                    if self.me.as_ref().map(|m| m.id == u.id).unwrap_or(false) {
+                        self.users.insert(u.id.clone(), u.clone());
+                        self.me = Some(u);
+                    }
+                }
+                Ev::StatusChanged(s) => self.status = s,
+                Ev::AccountOk(msg) => {
+                    let kind = self.st.busy.take();
+                    self.st.sudo = None;
+                    match kind {
+                        Some(BusyKind::Password) => self.st.close_password_form(),
+                        Some(BusyKind::Username) => self.st.editing_username = false,
+                        Some(BusyKind::Email) => self.st.email = Default::default(),
+                        _ => {}
+                    }
+                    self.st.flash(msg, true);
+                }
+                Ev::AccountError(msg) => {
+                    self.st.busy = None;
+                    if let Some(d) = &mut self.st.sudo {
+                        d.error = Some(msg.clone());
+                        d.waiting = false;
+                    }
+                    self.st.flash(msg, false);
+                }
+                Ev::SudoRequired { action, methods } => {
+                    self.st.busy = None;
+                    let mut d = SudoDialog::new(action, methods);
+                    if let Some(old) = &self.st.sudo {
+                        d.error = Some("That didn't work - try again.".into());
+                        d.email_ticket = old.email_ticket.clone();
+                        d.mode = old.mode;
+                    }
+                    self.st.sudo = Some(d);
+                }
+                Ev::SudoEmailSent { ticket } => {
+                    if let Some(d) = &mut self.st.sudo {
+                        d.email_ticket = Some(ticket);
+                        d.waiting = false;
+                        d.error = None;
+                    }
+                }
+                Ev::EmailFlow(step) => self.email_step(step),
+            }
+        }
+    }
+
+    fn email_step(&mut self, step: EmailStep) {
+        self.st.busy = None;
+        let e = &mut self.st.email;
+        e.code.clear();
+        match step {
+            EmailStep::Started {
+                ticket,
+                require_original,
+                original_email,
+                original_proof,
+            } => {
+                e.ticket = ticket;
+                e.original_email = original_email;
+                match (require_original, original_proof) {
+                    (false, Some(proof)) => {
+                        e.original_proof = proof;
+                        e.stage = EmailStage::EnterNew;
+                    }
+                    _ => e.stage = EmailStage::VerifyOriginal,
+                }
+            }
+            EmailStep::OriginalVerified { original_proof } => {
+                e.original_proof = original_proof;
+                e.stage = EmailStage::EnterNew;
+            }
+            EmailStep::NewCodeSent => e.stage = EmailStage::VerifyNew,
+            EmailStep::NewVerified { email_token } => {
+                e.stage = EmailStage::Applying;
+                self.st.busy = Some(BusyKind::Email);
+                self.send(Cmd::Account {
+                    action: AccountAction::EmailApply { email_token },
+                    proof: None,
+                });
             }
         }
     }
@@ -449,6 +584,7 @@ impl App {
         if self.selected_channel.as_deref() != Some(channel_id.as_str()) && !mine {
             self.unread.insert(channel_id.clone());
         }
+        let max = self.cfg.prefs.max_messages.max(50);
         let Some(entry) = self.messages.get_mut(&channel_id) else {
             return;
         };
@@ -466,14 +602,13 @@ impl App {
                 return;
             }
         }
-        // insert before any still-pending local messages
         let pos = entry
             .list
             .iter()
             .position(|x| x.pending || x.failed)
             .unwrap_or(entry.list.len());
         entry.list.insert(pos, m);
-        while entry.list.len() > MAX_MESSAGES_PER_CHANNEL {
+        while entry.list.len() > max {
             entry.list.pop_front();
             entry.reached_start = false;
         }
@@ -486,13 +621,13 @@ impl App {
         self.editing = None;
         self.lru.retain(|x| x != &id);
         self.lru.push_back(id.clone());
-        while self.lru.len() > MAX_CACHED_CHANNELS {
+        let max = self.cfg.prefs.max_channels.max(2);
+        while self.lru.len() > max {
             if let Some(old) = self.lru.pop_front() {
                 self.messages.remove(&old);
             }
         }
-        let needs_load = !self.messages.contains_key(&id);
-        if needs_load {
+        if !self.messages.contains_key(&id) {
             self.messages.insert(
                 id.clone(),
                 ChannelMessages {
@@ -507,7 +642,7 @@ impl App {
         }
     }
 
-    fn logout(&mut self) {
+    pub(crate) fn logout(&mut self) {
         self.send(Cmd::Logout);
         self.cfg.token = None;
         self.cfg.save();
@@ -524,6 +659,8 @@ impl App {
         self.selected_guild = None;
         self.selected_channel = None;
         self.composer.clear();
+        self.settings_open = false;
+        self.st = SettingsState::default();
         self.gateway_status = ("Offline".into(), false);
     }
 
@@ -570,210 +707,319 @@ impl App {
     // ------------------------------------------------------------ login UI
 
     fn login_ui(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.12).max(20.0));
-                ui.label(RichText::new("Fluxst").size(34.0).strong());
-                ui.label(RichText::new("A lightweight native client for Fluxer").weak());
-                ui.add_space(24.0);
-
-                let width = 320.0;
-                ui.allocate_ui(Vec2::new(width, 400.0), |ui| {
-                    ui.set_width(width);
-                    let busy = self.busy.is_some();
-                    match self.screen {
-                        Screen::Mfa => {
-                            ui.label("Enter the 6-digit code from your authenticator app (or a backup code).");
-                            ui.add_space(6.0);
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.mfa_code).hint_text("123456").desired_width(width));
-                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if (ui.add_enabled(!busy, egui::Button::new("Verify")).clicked() || enter) && !busy {
-                                    self.send(Cmd::Mfa { code: self.mfa_code.clone() });
-                                }
-                                if ui.button("Back").clicked() {
-                                    self.screen = Screen::Login;
-                                    self.busy = None;
-                                }
-                            });
-                        }
-                        Screen::WaitingIp => {
-                            ui.spinner();
-                            ui.label("Fluxer doesn't recognise this location yet.");
-                            ui.label("Check your email and click the approval link - Fluxst will sign in automatically once you do.");
-                            ui.add_space(8.0);
-                            if ui.button("Cancel").clicked() {
-                                self.screen = Screen::Login;
-                            }
-                        }
-                        _ => {
-                            ui.label("Instance");
-                            ui.add(egui::TextEdit::singleline(&mut self.instance).hint_text("fluxer.app").desired_width(width));
-                            ui.add_space(6.0);
-                            let mut submit = false;
-                            if self.use_token {
-                                ui.label("Session token");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.token_input)
-                                        .password(true)
-                                        .hint_text("flx_…")
-                                        .desired_width(width),
+        let p = self.pal;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.bg_primary))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.1).max(20.0));
+                    let width = 360.0;
+                    egui::Frame::none()
+                        .fill(p.bg_secondary)
+                        .rounding(Rounding::same(12.0))
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::same(28.0))
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Fluxst")
+                                        .size(30.0)
+                                        .strong()
+                                        .color(p.text_primary),
                                 );
-                                submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            } else {
-                                ui.label("Email or username");
-                                ui.add(egui::TextEdit::singleline(&mut self.login).desired_width(width));
-                                ui.add_space(6.0);
-                                ui.label("Password");
-                                let r = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(width));
-                                submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            }
-                            ui.add_space(6.0);
-                            ui.checkbox(&mut self.remember, "Remember me on this computer");
-                            ui.add_space(10.0);
-                            let clicked = ui
-                                .add_enabled(!busy, egui::Button::new(RichText::new("Sign in").strong()).min_size(Vec2::new(width, 32.0)))
-                                .clicked();
-                            if (clicked || submit) && !busy {
-                                self.login_error = None;
-                                if self.use_token {
-                                    self.send(Cmd::TokenLogin {
-                                        instance: self.instance.clone(),
-                                        token: self.token_input.clone(),
-                                        remember: self.remember,
-                                    });
-                                } else {
-                                    self.send(Cmd::Login {
-                                        instance: self.instance.clone(),
-                                        login: self.login.clone(),
-                                        password: self.password.clone(),
-                                        remember: self.remember,
-                                    });
-                                }
-                                self.busy = Some("Connecting…".into());
-                            }
-                            ui.add_space(6.0);
-                            let toggle = if self.use_token { "Use email and password instead" } else { "Sign in with a token instead" };
-                            if ui.link(toggle).clicked() {
-                                self.use_token = !self.use_token;
-                            }
-                        }
-                    }
-                    ui.add_space(12.0);
-                    if let Some(b) = &self.busy {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(b);
+                                ui.label(
+                                    RichText::new("A lightweight native client for Fluxer")
+                                        .color(p.text_muted),
+                                );
+                            });
+                            ui.add_space(18.0);
+                            self.login_form(ui, width);
                         });
-                    }
-                    if let Some(e) = &self.login_error {
-                        ui.colored_label(Color32::from_rgb(240, 110, 110), e);
-                    }
                 });
             });
-        });
+    }
+
+    fn login_form(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.pal;
+        let busy = self.busy.is_some();
+        let field_label = |ui: &mut egui::Ui, t: &str| {
+            ui.label(
+                RichText::new(t.to_uppercase())
+                    .small()
+                    .strong()
+                    .color(p.text_muted),
+            );
+        };
+        match self.screen {
+            Screen::Mfa => {
+                ui.label("Enter the 6-digit code from your authenticator app (or a backup code).");
+                ui.add_space(8.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.mfa_code)
+                        .hint_text("123456")
+                        .desired_width(width),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if (crate::theme::primary_button(ui, &p, "Verify", !busy).clicked() || enter)
+                        && !busy
+                    {
+                        self.send(Cmd::Mfa {
+                            code: self.mfa_code.clone(),
+                        });
+                    }
+                    if ui.button("Back").clicked() {
+                        self.screen = Screen::Login;
+                        self.busy = None;
+                    }
+                });
+            }
+            Screen::WaitingIp => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Approve this sign-in").strong());
+                });
+                ui.label("Fluxer doesn't recognise this location yet. Check your email and click the approval link - Fluxst will sign in automatically once you do.");
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    self.screen = Screen::Login;
+                }
+            }
+            _ => {
+                field_label(ui, "Instance");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.instance)
+                        .hint_text("fluxer.app")
+                        .desired_width(width),
+                );
+                ui.add_space(8.0);
+                let mut submit = false;
+                if self.use_token {
+                    field_label(ui, "Session token");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.token_input)
+                            .password(true)
+                            .hint_text("flx_…")
+                            .desired_width(width),
+                    );
+                    submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                } else {
+                    field_label(ui, "Email or username");
+                    ui.add(egui::TextEdit::singleline(&mut self.login).desired_width(width));
+                    ui.add_space(8.0);
+                    field_label(ui, "Password");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .desired_width(width),
+                    );
+                    submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.remember, "Remember me on this computer");
+                ui.add_space(10.0);
+                let clicked = ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("Log In").strong().color(Color32::WHITE))
+                            .fill(p.brand)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(width, 38.0)),
+                    )
+                    .clicked();
+                if (clicked || submit) && !busy {
+                    self.login_error = None;
+                    if self.use_token {
+                        self.send(Cmd::TokenLogin {
+                            instance: self.instance.clone(),
+                            token: self.token_input.clone(),
+                            remember: self.remember,
+                        });
+                    } else {
+                        self.send(Cmd::Login {
+                            instance: self.instance.clone(),
+                            login: self.login.clone(),
+                            password: self.password.clone(),
+                            remember: self.remember,
+                        });
+                    }
+                    self.busy = Some("Connecting…".into());
+                }
+                ui.add_space(8.0);
+                let toggle = if self.use_token {
+                    "Use email and password instead"
+                } else {
+                    "Sign in with a token instead"
+                };
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new(toggle).color(p.link)).sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    self.use_token = !self.use_token;
+                }
+            }
+        }
+        ui.add_space(12.0);
+        if let Some(b) = &self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(b).color(p.text_muted));
+            });
+        }
+        if let Some(e) = &self.login_error {
+            ui.label(RichText::new(e).color(p.danger));
+        }
     }
 
     // ------------------------------------------------------------ main UI
 
     fn main_ui(&mut self, ctx: &egui::Context) {
-        // status bar
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let (text, ok) = &self.gateway_status;
-                let dot = if *ok {
-                    Color32::from_rgb(80, 200, 120)
-                } else {
-                    Color32::from_rgb(230, 170, 60)
-                };
-                ui.colored_label(dot, "●");
-                ui.label(RichText::new(text).small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(bytes) = self.ram {
-                        ui.label(
-                            RichText::new(format!("RAM: {:.0} MB", bytes as f64 / 1_048_576.0))
-                                .small()
-                                .weak(),
-                        )
-                        .on_hover_text("Physical memory used by Fluxst right now");
-                    }
-                    if let Some((t, at)) = &self.toast {
-                        if at.elapsed() < Duration::from_secs(6) {
-                            ui.colored_label(
-                                Color32::from_rgb(240, 110, 110),
-                                RichText::new(t).small(),
-                            );
-                        }
-                    }
+        let p = self.pal;
+        if self.cfg.prefs.show_status_bar {
+            egui::TopBottomPanel::bottom("status")
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.bg_secondary)
+                        .inner_margin(Margin::symmetric(10.0, 3.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (text, ok) = &self.gateway_status;
+                        let dot = if *ok { p.success } else { p.warning };
+                        ui.label(RichText::new("●").color(dot).small());
+                        ui.label(RichText::new(text).small().color(p.text_muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(bytes) = self.ram {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "RAM {:.0} MB",
+                                        bytes as f64 / 1_048_576.0
+                                    ))
+                                    .small()
+                                    .color(p.text_faint),
+                                )
+                                .on_hover_text("Physical memory used by Fluxst right now");
+                            }
+                        });
+                    });
                 });
-            });
-        });
+        } else if !self.gateway_status.1 {
+            egui::TopBottomPanel::top("conn_banner")
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.warning)
+                        .inner_margin(Margin::symmetric(10.0, 3.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(&self.gateway_status.0)
+                            .small()
+                            .color(Color32::BLACK),
+                    );
+                });
+        }
 
         self.server_rail(ctx);
         self.channel_sidebar(ctx);
 
+        if let Some((t, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(6) {
+                egui::Area::new(egui::Id::new("toast"))
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -90.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(p.danger)
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| ui.label(RichText::new(t).color(Color32::WHITE)));
+                    });
+            }
+        }
+
         let Some(channel_id) = self.selected_channel.clone() else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    match &self.busy {
-                        Some(b) => ui.label(RichText::new(b).weak()),
-                        None => ui.label(
-                            RichText::new("Pick a channel or conversation on the left").weak(),
-                        ),
-                    };
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg_primary))
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        let text = self
+                            .busy
+                            .clone()
+                            .unwrap_or_else(|| "Pick a channel or conversation on the left".into());
+                        ui.label(RichText::new(text).color(p.text_muted));
+                    });
                 });
-            });
             return;
         };
 
-        let title = self
-            .find_channel(&channel_id)
-            .map(|c| {
-                let prefix = if c.guild_id.is_some() { "# " } else { "@ " };
-                format!("{prefix}{}", self.channel_title(c))
-            })
-            .unwrap_or_else(|| "Channel".into());
+        let channel = self.find_channel(&channel_id).cloned();
+        let (icon, title) = match &channel {
+            Some(c) if c.guild_id.is_some() => ("#", self.channel_title(c)),
+            Some(c) => ("@", self.channel_title(c)),
+            None => ("#", "channel".to_string()),
+        };
 
-        egui::TopBottomPanel::top("channel_header").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(&title).strong().size(16.0));
-            ui.add_space(2.0);
-        });
-
-        self.composer_ui(ctx, &channel_id, &title);
-
-        let mut action: Option<MsgAction> = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let me_id = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
-            let guilds = &self.guilds;
-            let lookup = move |id: &str| {
-                guilds
-                    .iter()
-                    .flat_map(|g| g.channels.iter().flatten())
-                    .find(|c| c.id == id)
-                    .map(|c| c.name.clone())
-            };
-            let Some(entry) = self.messages.get(&channel_id) else {
-                return;
-            };
-            egui::ScrollArea::vertical()
-                .id_source(("messages", &channel_id))
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    action = message_list(
-                        ui,
-                        &channel_id,
-                        entry,
-                        &me_id,
-                        &self.users,
-                        &self.editing,
-                        &mut self.edit_text,
-                        lookup,
+        egui::TopBottomPanel::top("channel_header")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_primary)
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
+                    .stroke(Stroke::new(1.0, p.border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon).size(20.0).color(p.text_faint));
+                    ui.label(
+                        RichText::new(&title)
+                            .strong()
+                            .size(16.0)
+                            .color(p.text_primary),
                     );
                 });
-        });
+            });
+
+        self.composer_ui(ctx, &channel_id, &format!("{icon}{title}"));
+
+        let mut action: Option<MsgAction> = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
+                left: 0.0,
+                right: 4.0,
+                top: 0.0,
+                bottom: 0.0,
+            }))
+            .show(ctx, |ui| {
+                let me_id = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+                let guilds = &self.guilds;
+                let lookup = move |id: &str| {
+                    guilds
+                        .iter()
+                        .flat_map(|g| g.channels.iter().flatten())
+                        .find(|c| c.id == id)
+                        .map(|c| c.name.clone())
+                };
+                let Some(entry) = self.messages.get(&channel_id) else {
+                    return;
+                };
+                let view = ListView {
+                    channel_id: &channel_id,
+                    me_id: &me_id,
+                    users: &self.users,
+                    editing: &self.editing,
+                    prefs: &self.cfg.prefs,
+                    pal: &p,
+                };
+                egui::ScrollArea::vertical()
+                    .id_source(("messages", &channel_id))
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        action = message_list(ui, &view, entry, &mut self.edit_text, lookup);
+                    });
+            });
 
         if let Some(a) = action {
             self.apply_action(a, ctx);
@@ -828,28 +1074,34 @@ impl App {
     }
 
     fn server_rail(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
         egui::SidePanel::left("servers")
             .resizable(false)
-            .exact_width(68.0)
+            .exact_width(72.0)
+            .frame(egui::Frame::none().fill(p.bg_secondary))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             let dm_unread = self.dms.iter().any(|c| self.unread.contains(&c.id));
                             if rail_button(
                                 ui,
+                                &p,
                                 "@",
-                                "Direct messages",
+                                "Direct Messages",
                                 self.selected_guild.is_none(),
                                 dm_unread,
-                                Color32::from_rgb(88, 101, 242),
+                                None,
                             ) {
                                 self.selected_guild = None;
                             }
-                            ui.add_space(4.0);
-                            ui.separator();
+                            ui.add_space(6.0);
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(32.0, 2.0), Sense::hover());
+                            ui.painter().rect_filled(r, 1.0, p.border);
+                            ui.add_space(6.0);
                             let mut clicked = None;
                             for g in &self.guilds {
                                 let unread = g
@@ -861,15 +1113,16 @@ impl App {
                                     self.selected_guild.as_deref() == Some(g.id.as_str());
                                 if rail_button(
                                     ui,
+                                    &p,
                                     &initials(&g.name),
                                     &g.name,
                                     selected,
                                     unread,
-                                    id_color(&g.id),
+                                    Some(&g.id),
                                 ) {
                                     clicked = Some(g.id.clone());
                                 }
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                             }
                             if let Some(id) = clicked {
                                 self.selected_guild = Some(id);
@@ -880,110 +1133,75 @@ impl App {
     }
 
     fn channel_sidebar(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
         egui::SidePanel::left("channels")
             .resizable(true)
-            .default_width(230.0)
-            .width_range(160.0..=400.0)
+            .default_width(240.0)
+            .width_range(180.0..=400.0)
+            .frame(egui::Frame::none().fill(p.bg_secondary))
             .show(ctx, |ui| {
-                // user box at the bottom
-                egui::TopBottomPanel::bottom("me_box").show_inside(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if let Some(me) = &self.me {
-                            avatar(ui, &me.id, me.name(), 28.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(me.name()).strong());
-                                ui.label(RichText::new(&me.username).small().weak());
-                            });
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Log out").clicked() {
-                                self.logout();
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                });
+                self.user_area(ui);
 
                 let mut open: Option<String> = None;
-                match self.selected_guild.clone() {
-                    None => {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Direct messages").strong());
-                        ui.separator();
-                        let mut dms: Vec<&Channel> = self.dms.iter().collect();
-                        dms.sort_by(|a, b| {
-                            snowflake_key(&b.last_message_id)
-                                .cmp(&snowflake_key(&a.last_message_id))
-                        });
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if dms.is_empty() {
-                                    ui.label(RichText::new("No conversations yet").weak());
-                                }
-                                for c in dms {
-                                    let title = self.channel_title(c);
-                                    let selected =
-                                        self.selected_channel.as_deref() == Some(c.id.as_str());
-                                    let unread = self.unread.contains(&c.id);
-                                    let r = ui.horizontal(|ui| {
+                let header = match &self.selected_guild {
+                    None => "Direct Messages".to_string(),
+                    Some(gid) => self
+                        .guilds
+                        .iter()
+                        .find(|g| &g.id == gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default(),
+                };
+                egui::Frame::none()
+                    .inner_margin(Margin::symmetric(14.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(header)
+                                .strong()
+                                .size(15.0)
+                                .color(p.text_primary),
+                        );
+                    });
+                let (r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(r, 0.0, p.border);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::none()
+                            .inner_margin(Margin::symmetric(8.0, 8.0))
+                            .show(ui, |ui| match self.selected_guild.clone() {
+                                None => {
+                                    let mut dms: Vec<&Channel> = self.dms.iter().collect();
+                                    dms.sort_by(|a, b| {
+                                        snowflake_key(&b.last_message_id)
+                                            .cmp(&snowflake_key(&a.last_message_id))
+                                    });
+                                    if dms.is_empty() {
+                                        ui.label(
+                                            RichText::new("No conversations yet")
+                                                .color(p.text_faint),
+                                        );
+                                    }
+                                    for c in dms {
+                                        let title = self.channel_title(c);
+                                        let selected =
+                                            self.selected_channel.as_deref() == Some(c.id.as_str());
+                                        let unread = self.unread.contains(&c.id);
                                         let first = c
                                             .recipients
                                             .first()
                                             .map(|u| u.id.clone())
                                             .unwrap_or_else(|| c.id.clone());
-                                        avatar(ui, &first, &title, 24.0);
-                                        channel_label(ui, &title, selected, unread)
-                                    });
-                                    if r.inner.clicked() {
-                                        open = Some(c.id.clone());
-                                    }
-                                }
-                            });
-                    }
-                    Some(gid) => {
-                        let Some(guild) = self.guilds.iter().find(|g| g.id == gid) else {
-                            return;
-                        };
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&guild.name).strong());
-                        ui.separator();
-                        let channels = guild.channels.clone().unwrap_or_default();
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for (category, list) in group_channels(&channels) {
-                                    if let Some(cat) = category {
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(cat.name.to_uppercase())
-                                                .small()
-                                                .weak()
-                                                .strong(),
-                                        );
-                                    }
-                                    for c in list {
-                                        if c.is_voice() {
-                                            ui.label(
-                                                RichText::new(format!("🔊 {}", c.name)).weak(),
-                                            )
-                                            .on_hover_text(
-                                                "Voice channels aren't supported in Fluxst yet",
-                                            );
-                                            continue;
-                                        }
-                                        if !c.is_text() {
-                                            continue;
-                                        }
-                                        let selected =
-                                            self.selected_channel.as_deref() == Some(c.id.as_str());
-                                        let unread = self.unread.contains(&c.id);
-                                        if channel_label(
+                                        if nav_row(
                                             ui,
-                                            &format!("# {}", c.name),
+                                            &p,
+                                            &title,
                                             selected,
                                             unread,
+                                            RowIcon::Avatar(&first),
                                         )
                                         .clicked()
                                         {
@@ -991,89 +1209,298 @@ impl App {
                                         }
                                     }
                                 }
+                                Some(gid) => {
+                                    let channels = self
+                                        .guilds
+                                        .iter()
+                                        .find(|g| g.id == gid)
+                                        .and_then(|g| g.channels.clone())
+                                        .unwrap_or_default();
+                                    for (category, list) in group_channels(&channels) {
+                                        if let Some(cat) = category {
+                                            ui.add_space(12.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  {}",
+                                                    cat.name.to_uppercase()
+                                                ))
+                                                .small()
+                                                .strong()
+                                                .color(p.text_faint),
+                                            );
+                                            ui.add_space(2.0);
+                                        }
+                                        for c in list {
+                                            if c.is_voice() {
+                                                nav_row(
+                                                    ui,
+                                                    &p,
+                                                    &c.name,
+                                                    false,
+                                                    false,
+                                                    RowIcon::Text("🔊"),
+                                                )
+                                                .on_hover_text(
+                                                    "Voice channels aren't supported in Fluxst yet",
+                                                );
+                                                continue;
+                                            }
+                                            if !c.is_text() {
+                                                continue;
+                                            }
+                                            let selected = self.selected_channel.as_deref()
+                                                == Some(c.id.as_str());
+                                            let unread = self.unread.contains(&c.id);
+                                            if nav_row(
+                                                ui,
+                                                &p,
+                                                &c.name,
+                                                selected,
+                                                unread,
+                                                RowIcon::Text("#"),
+                                            )
+                                            .clicked()
+                                            {
+                                                open = Some(c.id.clone());
+                                            }
+                                        }
+                                    }
+                                }
                             });
-                    }
-                }
+                    });
                 if let Some(id) = open {
                     self.open_channel(id);
                 }
             });
     }
 
-    fn composer_ui(&mut self, ctx: &egui::Context, channel_id: &str, title: &str) {
-        egui::TopBottomPanel::bottom("composer").show(ctx, |ui| {
-            ui.add_space(4.0);
-            // typing indicator
-            let now = Instant::now();
-            let typers: Vec<String> = self
-                .typing
-                .get(channel_id)
-                .map(|l| {
-                    l.iter()
-                        .filter(|(_, _, t)| now.duration_since(*t) < TYPING_TIMEOUT)
-                        .map(|(_, n, _)| n.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let typing_text = match typers.len() {
-                0 => String::new(),
-                1 => format!("{} is typing…", typers[0]),
-                2 => format!("{} and {} are typing…", typers[0], typers[1]),
-                _ => "Several people are typing…".into(),
-            };
-            ui.label(RichText::new(typing_text).small().weak());
-
-            if let Some((_, name)) = self.reply_to.clone() {
+    /// Bottom-left box: avatar with status, name, status picker and settings gear.
+    fn user_area(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        egui::TopBottomPanel::bottom("me_box")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_secondary_alt)
+                    .inner_margin(Margin::symmetric(8.0, 8.0)),
+            )
+            .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Replying to {name}")).small());
-                    if ui.small_button("✖").clicked() {
-                        self.reply_to = None;
+                    let Some(me) = self.me.clone() else {
+                        ui.spinner();
+                        return;
+                    };
+                    let status_color = p.status_color(&self.status);
+                    let resp = ui
+                        .scope(|ui| {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                            paint_avatar(ui, rect, &me.id, me.name());
+                            let dot = rect.right_bottom() - Vec2::splat(5.0);
+                            ui.painter().circle_filled(dot, 6.5, p.bg_secondary_alt);
+                            ui.painter().circle_filled(dot, 4.5, status_color);
+                            resp
+                        })
+                        .inner;
+                    let popup_id = ui.make_persistent_id("status_popup");
+                    if resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(popup_id));
                     }
-                });
-            }
+                    egui::popup_above_or_below_widget(
+                        ui,
+                        popup_id,
+                        &resp,
+                        egui::AboveOrBelow::Above,
+                        egui::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            ui.set_min_width(170.0);
+                            for (key, label) in [
+                                ("online", "Online"),
+                                ("idle", "Idle"),
+                                ("dnd", "Do Not Disturb"),
+                                ("invisible", "Invisible"),
+                            ] {
+                                let text = RichText::new(format!("●  {label}")).color(
+                                    if self.status == key {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    },
+                                );
+                                if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                                    self.status = key.to_string();
+                                    self.send(Cmd::SetStatus(key.to_string()));
+                                }
+                            }
+                        },
+                    );
+                    resp.on_hover_text("Set status");
 
-            let composer_id = egui::Id::new("composer");
-            let had_focus = ui.memory(|m| m.has_focus(composer_id));
-            let enter = had_focus
-                && ui.input_mut(|i| {
-                    !i.modifiers.shift
-                        && i.key_pressed(egui::Key::Enter)
-                        && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                });
-            let before = self.composer.len();
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut self.composer)
-                    .id(composer_id)
-                    .desired_rows(1)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(format!(
-                        "Message {title}  (Enter to send, Shift+Enter for a new line)"
-                    )),
-            );
-            if self.composer.len() != before && !self.composer.is_empty() {
-                let due = self
-                    .last_typing_sent
-                    .map(|t| t.elapsed() > Duration::from_secs(8))
-                    .unwrap_or(true);
-                if due {
-                    self.last_typing_sent = Some(Instant::now());
-                    self.send(Cmd::Typing {
-                        channel_id: channel_id.to_string(),
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(me.name()).strong().color(p.text_primary));
+                        let st = match self.status.as_str() {
+                            "idle" => "Idle",
+                            "dnd" => "Do Not Disturb",
+                            "invisible" => "Invisible",
+                            _ => "Online",
+                        };
+                        ui.label(RichText::new(st).small().color(p.text_muted));
                     });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let gear = ui.add(
+                            egui::Button::new(RichText::new("⚙").size(18.0).color(p.text_muted))
+                                .frame(false),
+                        );
+                        if gear.on_hover_text("User Settings").clicked() {
+                            self.open_settings();
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.st.message = None;
+        self.send(Cmd::FetchAccount);
+    }
+
+    fn composer_ui(&mut self, ctx: &egui::Context, channel_id: &str, title: &str) {
+        let p = self.pal;
+        egui::TopBottomPanel::bottom("composer")
+            .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 0.0,
+                bottom: 10.0,
+            }))
+            .show(ctx, |ui| {
+                if let Some((_, name)) = self.reply_to.clone() {
+                    egui::Frame::none()
+                        .fill(p.bg_secondary_alt)
+                        .rounding(Rounding {
+                            nw: 8.0,
+                            ne: 8.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        })
+                        .inner_margin(Margin::symmetric(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Replying to ").small().color(p.text_muted));
+                                ui.label(
+                                    RichText::new(&name).small().strong().color(p.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("✖").small())
+                                                    .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.reply_to = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
                 }
-            }
-            if enter {
-                self.send_message();
-                resp.request_focus();
-            }
-            ui.add_space(6.0);
-        });
+
+                let composer_id = egui::Id::new("composer");
+                let had_focus = ui.memory(|m| m.has_focus(composer_id));
+                let enter_sends = self.cfg.prefs.enter_sends;
+                let send = had_focus
+                    && ui.input_mut(|i| {
+                        let pressed = i.key_pressed(egui::Key::Enter);
+                        if enter_sends {
+                            pressed
+                                && !i.modifiers.shift
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        } else {
+                            pressed
+                                && i.modifiers.command
+                                && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                        }
+                    });
+                let before = self.composer.len();
+                let hint = if enter_sends {
+                    format!("Message {title}")
+                } else {
+                    format!("Message {title}  (Ctrl+Enter to send)")
+                };
+                let resp = egui::Frame::none()
+                    .fill(p.bg_textarea)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.composer)
+                                .id(composer_id)
+                                .frame(false)
+                                .desired_rows(1)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(hint),
+                        )
+                    })
+                    .inner;
+                if self.composer.len() != before
+                    && !self.composer.is_empty()
+                    && self.cfg.prefs.send_typing
+                {
+                    let due = self
+                        .last_typing_sent
+                        .map(|t| t.elapsed() > Duration::from_secs(8))
+                        .unwrap_or(true);
+                    if due {
+                        self.last_typing_sent = Some(Instant::now());
+                        self.send(Cmd::Typing {
+                            channel_id: channel_id.to_string(),
+                        });
+                    }
+                }
+                if send {
+                    self.send_message();
+                    resp.request_focus();
+                }
+
+                // typing indicator line (always reserve the space so the layout doesn't jump)
+                let now = Instant::now();
+                let typers: Vec<String> = if self.cfg.prefs.show_typing {
+                    self.typing
+                        .get(channel_id)
+                        .map(|l| {
+                            l.iter()
+                                .filter(|(_, _, t)| now.duration_since(*t) < TYPING_TIMEOUT)
+                                .map(|(_, n, _)| n.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let typing_text = match typers.len() {
+                    0 => " ".to_string(),
+                    1 => format!("{} is typing…", typers[0]),
+                    2 => format!("{} and {} are typing…", typers[0], typers[1]),
+                    _ => "Several people are typing…".into(),
+                };
+                ui.label(
+                    RichText::new(typing_text)
+                        .small()
+                        .strong()
+                        .color(p.text_muted),
+                );
+            });
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.apply_prefs(ctx);
 
         if self
             .ram_checked
@@ -1085,11 +1512,11 @@ impl eframe::App for App {
         }
 
         match self.screen {
+            Screen::Main if self.settings_open => self.settings_ui(ctx),
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
         }
 
-        // Only wake up periodically when something time-based is on screen.
         let now = Instant::now();
         self.typing.retain(|_, l| {
             l.retain(|(_, _, t)| now.duration_since(*t) < TYPING_TIMEOUT);
@@ -1108,12 +1535,11 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------- widgets
 
-fn id_color(id: &str) -> Color32 {
+pub(crate) fn id_color(id: &str) -> Color32 {
     let mut h: u32 = 2166136261;
     for b in id.bytes() {
         h = (h ^ b as u32).wrapping_mul(16777619);
     }
-    // HSV (s=0.45, v=0.65) -> RGB
     let hue = (h % 360) as f32 / 60.0;
     let (v, s) = (0.65f32, 0.45f32);
     let c = v * s;
@@ -1144,8 +1570,8 @@ fn initials(name: &str) -> String {
     }
 }
 
-fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+pub(crate) fn paint_avatar(ui: &egui::Ui, rect: egui::Rect, id: &str, name: &str) {
+    let size = rect.width();
     ui.painter()
         .circle_filled(rect.center(), size / 2.0, id_color(id));
     let letter: String = name
@@ -1162,49 +1588,133 @@ fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32) {
     );
 }
 
+fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_avatar(ui, rect, id, name);
+}
+
 fn rail_button(
     ui: &mut egui::Ui,
+    p: &Palette,
     label: &str,
     tooltip: &str,
     selected: bool,
     unread: bool,
-    color: Color32,
+    color_id: Option<&str>,
 ) -> bool {
-    let size = 46.0;
+    let size = 48.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let rounding = if selected || resp.hovered() {
-        14.0
+    let hovered = resp.hovered();
+    let rounding = if selected || hovered {
+        16.0
     } else {
         size / 2.0
     };
-    let fill = if selected {
-        color
-    } else {
-        color.linear_multiply(0.55)
+    let fill = match (selected || hovered, color_id) {
+        (true, None) => p.brand,
+        (true, Some(id)) => id_color(id),
+        (false, _) => p.rail_item,
     };
     ui.painter().rect_filled(rect, rounding, fill);
+    let fg = if selected || hovered {
+        Color32::WHITE
+    } else {
+        p.text_secondary
+    };
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(15.0),
-        Color32::WHITE,
+        FontId::proportional(16.0),
+        fg,
     );
-    if unread && !selected {
-        let dot = egui::pos2(rect.left() - 6.0, rect.center().y);
-        ui.painter().circle_filled(dot, 4.0, Color32::WHITE);
+    // left "pill" indicator like the official client
+    let pill_h = if selected {
+        36.0
+    } else if hovered {
+        18.0
+    } else if unread {
+        8.0
+    } else {
+        0.0
+    };
+    if pill_h > 0.0 {
+        let x = ui.max_rect().left();
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(x + 2.0, rect.center().y),
+            Vec2::new(8.0, pill_h),
+        );
+        ui.painter().rect_filled(pill, 4.0, p.text_primary);
     }
     resp.on_hover_text(tooltip).clicked()
 }
 
-fn channel_label(ui: &mut egui::Ui, text: &str, selected: bool, unread: bool) -> egui::Response {
-    let mut rt = RichText::new(text);
-    if unread {
-        rt = rt.strong().color(Color32::WHITE);
-    } else if !selected {
-        rt = rt.color(Color32::from_gray(170));
+enum RowIcon<'a> {
+    Text(&'a str),
+    Avatar(&'a str),
+}
+
+/// A sidebar row (channel or DM) with hover/selected backgrounds.
+fn nav_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    selected: bool,
+    unread: bool,
+    icon: RowIcon,
+) -> egui::Response {
+    let height = match icon {
+        RowIcon::Avatar(_) => 42.0,
+        RowIcon::Text(_) => 32.0,
+    };
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 6.0, p.selected);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 6.0, p.hover);
     }
-    ui.add(egui::SelectableLabel::new(selected, rt))
+    let color = if selected || unread || resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    let mut x = rect.left() + 8.0;
+    match icon {
+        RowIcon::Text(t) => {
+            painter.text(
+                egui::pos2(x + 8.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                t,
+                FontId::proportional(18.0),
+                p.text_faint,
+            );
+            x += 24.0;
+        }
+        RowIcon::Avatar(id) => {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(x + 16.0, rect.center().y),
+                Vec2::splat(32.0),
+            );
+            paint_avatar(ui, r, id, text);
+            x += 42.0;
+        }
+    }
+    let font = FontId::proportional(15.0);
+    let galley = ui
+        .painter()
+        .layout(text.to_string(), font, color, rect.right() - x - 8.0);
+    let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, color);
+    if unread && !selected {
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(ui.max_rect().left() - 6.0, rect.center().y),
+            Vec2::new(8.0, 8.0),
+        );
+        ui.painter().rect_filled(pill, 4.0, p.text_primary);
+    }
+    resp
 }
 
 /// Group guild channels into (category, children) in display order.
@@ -1240,14 +1750,17 @@ fn group_channels(channels: &[Channel]) -> Vec<(Option<&Channel>, Vec<&Channel>)
     out
 }
 
-fn format_time(ts: &str) -> String {
+fn format_time(ts: &str, h24: bool, short: bool) -> String {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(t) => {
             let local = t.with_timezone(&chrono::Local);
-            if local.date_naive() == chrono::Local::now().date_naive() {
-                local.format("Today at %H:%M").to_string()
+            let clock = if h24 { "%H:%M" } else { "%-I:%M %p" };
+            if short {
+                local.format(clock).to_string()
+            } else if local.date_naive() == chrono::Local::now().date_naive() {
+                local.format(&format!("Today at {clock}")).to_string()
             } else {
-                local.format("%b %d, %Y %H:%M").to_string()
+                local.format(&format!("%m/%d/%Y {clock}")).to_string()
             }
         }
         Err(_) => String::new(),
@@ -1312,33 +1825,37 @@ fn resolve_mentions(
     out
 }
 
-fn render_content(ui: &mut egui::Ui, text: &str) {
+fn render_content(ui: &mut egui::Ui, p: &Palette, text: &str) {
     for (i, part) in text.split("```").enumerate() {
         if i % 2 == 1 {
-            // code block: drop a language tag on the first line
             let code = match part.split_once('\n') {
                 Some((first, rest)) if !first.trim().contains(' ') => rest,
                 _ => part,
             };
             egui::Frame::none()
-                .fill(ui.visuals().extreme_bg_color)
-                .inner_margin(6.0)
-                .rounding(4.0)
+                .fill(p.code_bg)
+                .stroke(Stroke::new(1.0, p.border))
+                .inner_margin(8.0)
+                .rounding(6.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(code.trim_end()).monospace());
+                    ui.label(
+                        RichText::new(code.trim_end())
+                            .monospace()
+                            .color(p.text_chat),
+                    );
                 });
         } else {
             let part = part.trim_matches('\n');
             if !part.is_empty() {
-                render_text(ui, part);
+                render_text(ui, p, part);
             }
         }
     }
 }
 
-fn render_text(ui: &mut egui::Ui, text: &str) {
+fn render_text(ui: &mut egui::Ui, p: &Palette, text: &str) {
     if !text.contains("http://") && !text.contains("https://") {
-        ui.label(text);
+        ui.label(RichText::new(text).color(p.text_chat));
         return;
     }
     for line in text.lines() {
@@ -1351,116 +1868,174 @@ fn render_text(ui: &mut egui::Ui, text: &str) {
                 if word.starts_with("http://") || word.starts_with("https://") {
                     ui.hyperlink(word);
                 } else if !word.is_empty() {
-                    ui.label(word);
+                    ui.label(RichText::new(word).color(p.text_chat));
                 }
             }
         });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ListView<'a> {
+    channel_id: &'a str,
+    me_id: &'a str,
+    users: &'a HashMap<String, User>,
+    editing: &'a Option<(String, String)>,
+    prefs: &'a Prefs,
+    pal: &'a Palette,
+}
+
 fn message_list(
     ui: &mut egui::Ui,
-    channel_id: &str,
+    v: &ListView,
     entry: &ChannelMessages,
-    me_id: &str,
-    users: &HashMap<String, User>,
-    editing: &Option<(String, String)>,
     edit_text: &mut String,
     channel_name: impl Fn(&str) -> Option<String>,
 ) -> Option<MsgAction> {
+    let p = v.pal;
+    let channel_id = v.channel_id;
     let mut action = None;
-    ui.add_space(6.0);
-    if entry.loading {
-        ui.horizontal(|ui| {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        if entry.loading {
             ui.spinner();
-            ui.label(RichText::new("Loading messages…").weak());
-        });
-    } else if !entry.reached_start && !entry.list.is_empty() {
-        if ui.button("Load older messages").clicked() {
-            action = Some(MsgAction::LoadOlder(channel_id.to_string()));
+            ui.label(RichText::new("Loading messages…").color(p.text_muted));
+        } else if !entry.reached_start && !entry.list.is_empty() {
+            if ui.button("Load older messages").clicked() {
+                action = Some(MsgAction::LoadOlder(channel_id.to_string()));
+            }
+        } else if entry.reached_start {
+            ui.label(
+                RichText::new("This is the beginning of the conversation.").color(p.text_faint),
+            );
         }
-    } else if entry.reached_start {
-        ui.label(RichText::new("This is the start of the conversation.").weak());
-    }
+    });
     if let Some(e) = &entry.error {
-        ui.colored_label(
-            Color32::from_rgb(240, 110, 110),
-            format!("Couldn't load messages: {e}"),
-        );
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(RichText::new(format!("Couldn't load messages: {e}")).color(p.danger));
+        });
     }
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+
+    let compact = v.prefs.compact;
+    let avatars = v.prefs.show_avatars && !compact;
+    let gutter = if avatars { 56.0 } else { 0.0 };
 
     let mut prev: Option<&Message> = None;
     for m in &entry.list {
         let grouped = prev
-            .map(|p| {
-                p.author.id == m.author.id
+            .map(|q| {
+                q.author.id == m.author.id
                     && m.reply.is_none()
-                    && same_minute_window(&p.timestamp, &m.timestamp)
+                    && same_window(&q.timestamp, &m.timestamp)
             })
             .unwrap_or(false);
         prev = Some(m);
-        if !grouped {
-            ui.add_space(8.0);
+        if !grouped && !compact {
+            ui.add_space(10.0);
         }
-        let is_editing = editing
+        let is_editing = v
+            .editing
             .as_ref()
             .map(|(c, id)| c == channel_id && id == &m.id)
             .unwrap_or(false);
 
+        // reserve a background slot so we can highlight the row on hover
+        let bg = ui.painter().add(Shape::Noop);
         let row = ui.horizontal(|ui| {
-            if grouped {
-                ui.add_space(40.0);
-            } else {
-                avatar(ui, &m.author.id, m.author_name(), 32.0);
+            ui.add_space(16.0);
+            if avatars {
+                if grouped {
+                    ui.add_space(gutter - 16.0);
+                } else {
+                    avatar(ui, &m.author.id, m.author_name(), 40.0);
+                    ui.add_space(gutter - 16.0 - 40.0 - 8.0);
+                }
             }
             ui.vertical(|ui| {
-                if !grouped {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if compact {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, true))
+                                .small()
+                                .color(p.text_faint),
+                        );
+                        ui.label(
+                            RichText::new(m.author_name())
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                    });
+                } else if !grouped {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(m.author_name())
                                 .strong()
-                                .color(id_color(&m.author.id)),
+                                .color(p.text_primary),
                         );
-                        ui.label(RichText::new(format_time(&m.timestamp)).small().weak());
+                        ui.label(
+                            RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, false))
+                                .small()
+                                .color(p.text_faint),
+                        );
                     });
                 }
                 if let Some(r) = &m.reply {
                     ui.label(
-                        RichText::new(format!("↪ {}: {}", r.author, r.snippet))
+                        RichText::new(format!("↪ @{}  {}", r.author, r.snippet))
                             .small()
-                            .weak(),
+                            .color(p.text_muted),
                     );
                 }
                 if is_editing {
-                    ui.add(
-                        egui::TextEdit::multiline(edit_text)
-                            .desired_rows(1)
-                            .desired_width(f32::INFINITY),
-                    );
+                    egui::Frame::none()
+                        .fill(p.bg_textarea)
+                        .rounding(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(edit_text)
+                                    .frame(false)
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                     ui.horizontal(|ui| {
-                        if ui.small_button("Save").clicked() {
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new("save").small().color(p.link))
+                                    .sense(Sense::click()),
+                            )
+                            .clicked()
+                        {
                             action = Some(MsgAction::SaveEdit(
                                 channel_id.to_string(),
                                 m.id.clone(),
                                 edit_text.clone(),
                             ));
                         }
-                        if ui.small_button("Cancel").clicked() {
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new("cancel").small().color(p.link))
+                                    .sense(Sense::click()),
+                            )
+                            .clicked()
+                        {
                             action = Some(MsgAction::CancelEdit);
                         }
                     });
                 } else if !m.content.is_empty() {
-                    let text = resolve_mentions(&m.content, users, &channel_name);
+                    let text = resolve_mentions(&m.content, v.users, &channel_name);
                     if m.pending || m.failed {
-                        ui.label(RichText::new(text).weak());
+                        ui.label(RichText::new(text).color(p.text_faint));
                     } else {
-                        render_content(ui, &text);
+                        render_content(ui, p, &text);
                     }
                 }
                 if m.edited && !is_editing {
-                    ui.label(RichText::new("(edited)").small().weak());
+                    ui.label(RichText::new("(edited)").small().color(p.text_faint));
                 }
                 for a in &m.attachments {
                     let size = human_size(a.size);
@@ -1473,42 +2048,50 @@ fn message_list(
                 }
                 for e in &m.embeds {
                     egui::Frame::none()
-                        .fill(ui.visuals().faint_bg_color)
-                        .inner_margin(6.0)
-                        .rounding(4.0)
+                        .fill(p.bg_secondary)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(8.0)
+                        .rounding(6.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(e).small());
+                            ui.label(RichText::new(e).small().color(p.text_secondary));
                         });
                 }
-                if m.pending {
-                    ui.label(RichText::new("sending…").small().weak());
-                }
                 if m.failed {
-                    ui.colored_label(
-                        Color32::from_rgb(240, 110, 110),
-                        RichText::new("Failed to send (right-click to remove)").small(),
+                    ui.label(
+                        RichText::new("Failed to send (right-click to remove)")
+                            .small()
+                            .color(p.danger),
                     );
                 }
             });
         });
 
-        let mine = m.author.id == me_id;
+        let rect = row.response.rect.expand2(Vec2::new(0.0, 2.0));
+        let full = egui::Rect::from_min_max(
+            egui::pos2(ui.max_rect().left(), rect.top()),
+            egui::pos2(ui.max_rect().right(), rect.bottom()),
+        );
+        if ui.rect_contains_pointer(full) {
+            ui.painter().set(bg, Shape::rect_filled(full, 0.0, p.hover));
+        }
+
+        let mine = m.author.id == v.me_id;
         row.response.interact(Sense::click()).context_menu(|ui| {
             if !m.pending && !m.failed && ui.button("Reply").clicked() {
                 action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
                 ui.close_menu();
             }
-            if ui.button("Copy text").clicked() {
+            if ui.button("Copy Text").clicked() {
                 action = Some(MsgAction::Copy(m.content.clone()));
                 ui.close_menu();
             }
-            if mine && !m.pending && !m.failed && ui.button("Edit").clicked() {
+            if mine && !m.pending && !m.failed && ui.button("Edit Message").clicked() {
                 action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
                 ui.close_menu();
             }
             if (mine || m.failed)
                 && ui
-                    .button(RichText::new("Delete").color(Color32::from_rgb(240, 110, 110)))
+                    .button(RichText::new("Delete Message").color(p.danger))
                     .clicked()
             {
                 action = Some(MsgAction::Delete(channel_id.to_string(), m.id.clone()));
@@ -1516,12 +2099,12 @@ fn message_list(
             }
         });
     }
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     action
 }
 
 /// Group consecutive messages from the same author sent within 7 minutes.
-fn same_minute_window(a: &str, b: &str) -> bool {
+fn same_window(a: &str, b: &str) -> bool {
     match (
         chrono::DateTime::parse_from_rfc3339(a),
         chrono::DateTime::parse_from_rfc3339(b),
