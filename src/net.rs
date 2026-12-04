@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const UA: &str = concat!(
-    "Fluxlite/",
+    "Fluxst/",
     env!("CARGO_PKG_VERSION"),
     " (native Rust client)"
 );
@@ -137,7 +137,7 @@ pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
     let (ev_tx, ev_rx) = mpsc::channel();
     let out = Out { tx: ev_tx, ctx };
     std::thread::Builder::new()
-        .name("fluxlite-net".into())
+        .name("fluxst-net".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -212,7 +212,7 @@ fn error_text(v: &Value, status: reqwest::StatusCode) -> String {
 }
 
 fn client_props() -> String {
-    let props = json!({ "os": std::env::consts::OS, "browser": "Fluxlite", "device": "desktop" });
+    let props = json!({ "os": std::env::consts::OS, "browser": "Fluxst", "device": "desktop" });
     base64::engine::general_purpose::STANDARD.encode(props.to_string())
 }
 
@@ -797,7 +797,7 @@ async fn gateway_once(
             "op": 2,
             "d": {
                 "token": token,
-                "properties": { "os": std::env::consts::OS, "browser": "Fluxlite", "device": "desktop" }
+                "properties": { "os": std::env::consts::OS, "browser": "Fluxst", "device": "desktop" }
             }
         }),
     };

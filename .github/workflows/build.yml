@@ -17,14 +17,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: fluxlite-windows-x64
-            bin: fluxlite.exe
+            artifact: fluxst-windows-x64
+            bin: fluxst.exe
           - os: ubuntu-latest
-            artifact: fluxlite-linux-x64
-            bin: fluxlite
+            artifact: fluxst-linux-x64
+            bin: fluxst
           - os: macos-latest
-            artifact: fluxlite-macos-arm64
-            bin: fluxlite
+            artifact: fluxst-macos-arm64
+            bin: fluxst
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

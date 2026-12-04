@@ -1,5 +1,5 @@
 [package]
-name = "fluxlite"
+name = "fluxst"
 version = "0.1.0"
 edition = "2021"
 description = "A lightweight native Fluxer client written in Rust - no Electron, no browser engine"

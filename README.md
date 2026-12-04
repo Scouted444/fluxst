@@ -1,13 +1,13 @@
-# Fluxlite
+# Fluxst
 
 A lightweight, native desktop client for [Fluxer](https://fluxer.app), written in Rust.
 
 The official desktop app is React running inside Electron, which means it ships a whole
-Chromium browser and uses browser-level amounts of RAM. Fluxlite talks to the same Fluxer
+Chromium browser and uses browser-level amounts of RAM. Fluxst talks to the same Fluxer
 API and gateway directly, and draws its UI with [egui](https://github.com/emilk/egui) on
 OpenGL - no browser engine, no JavaScript.
 
-The status bar shows Fluxlite's live RAM use, so you can compare it with the official app
+The status bar shows Fluxst's live RAM use, so you can compare it with the official app
 yourself.
 
 ## Features
@@ -61,13 +61,13 @@ header from any request to the API (it starts with `flx_`). Paste it into
 
 ## Where your data goes
 
-Fluxlite only talks to the Fluxer instance you sign in to. If "Remember me" is ticked, your
-session token is saved in plain text in your config folder (`fluxlite/config.json` under
+Fluxst only talks to the Fluxer instance you sign in to. If "Remember me" is ticked, your
+session token is saved in plain text in your config folder (`fluxst/config.json` under
 `%APPDATA%`, `~/.config` or `~/Library/Application Support`). Logging out deletes it.
 
 ## Disclaimer
 
-Fluxlite is an unofficial third-party client and isn't affiliated with Fluxer Platform AB.
+Fluxst is an unofficial third-party client and isn't affiliated with Fluxer Platform AB.
 Using third-party clients is at your own risk - check Fluxer's terms of service.
 
 ## License

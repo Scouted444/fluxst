@@ -13,7 +13,7 @@ pub struct Config {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("fluxlite").join("config.json"))
+    Some(dirs::config_dir()?.join("fluxst").join("config.json"))
 }
 
 impl Config {

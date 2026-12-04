@@ -573,7 +573,7 @@ impl App {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.12).max(20.0));
-                ui.label(RichText::new("Fluxlite").size(34.0).strong());
+                ui.label(RichText::new("Fluxst").size(34.0).strong());
                 ui.label(RichText::new("A lightweight native client for Fluxer").weak());
                 ui.add_space(24.0);
 
@@ -601,7 +601,7 @@ impl App {
                         Screen::WaitingIp => {
                             ui.spinner();
                             ui.label("Fluxer doesn't recognise this location yet.");
-                            ui.label("Check your email and click the approval link - Fluxlite will sign in automatically once you do.");
+                            ui.label("Check your email and click the approval link - Fluxst will sign in automatically once you do.");
                             ui.add_space(8.0);
                             if ui.button("Cancel").clicked() {
                                 self.screen = Screen::Login;
@@ -696,7 +696,7 @@ impl App {
                                 .small()
                                 .weak(),
                         )
-                        .on_hover_text("Physical memory used by Fluxlite right now");
+                        .on_hover_text("Physical memory used by Fluxst right now");
                     }
                     if let Some((t, at)) = &self.toast {
                         if at.elapsed() < Duration::from_secs(6) {
@@ -969,7 +969,7 @@ impl App {
                                                 RichText::new(format!("🔊 {}", c.name)).weak(),
                                             )
                                             .on_hover_text(
-                                                "Voice channels aren't supported in Fluxlite yet",
+                                                "Voice channels aren't supported in Fluxst yet",
                                             );
                                             continue;
                                         }
