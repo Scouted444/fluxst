@@ -14,9 +14,20 @@ pub struct RichCtx<'a> {
     pub images: &'a Images,
 }
 
+/// Inline markdown styling of a run of text.
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
+struct Sty {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    code: bool,
+    spoiler: bool,
+}
+
 #[derive(Debug, PartialEq)]
 enum Tok {
-    Text(String),
+    Text(String, Sty),
     Mention(String),
     Link(String),
     Custom {
@@ -130,15 +141,22 @@ pub fn has_emoji(text: &str) -> bool {
 
 // ------------------------------------------------------------------ tokenising
 
-fn push_text(out: &mut Vec<Tok>, s: &str) {
+fn push_text(out: &mut Vec<Tok>, s: &str, sty: Sty) {
     if s.is_empty() {
         return;
     }
-    if let Some(Tok::Text(t)) = out.last_mut() {
-        t.push_str(s);
-    } else {
-        out.push(Tok::Text(s.to_string()));
+    if let Some(Tok::Text(t, st)) = out.last_mut() {
+        if *st == sty {
+            t.push_str(s);
+            return;
+        }
     }
+    out.push(Tok::Text(s.to_string(), sty));
+}
+
+/// Does `marker` appear again later in the line (so it's a real pair)?
+fn closes(chars: &[char], from: usize, marker: &[char]) -> bool {
+    (from..chars.len()).any(|j| chars[j..].starts_with(marker))
 }
 
 /// Parse one `<...>` tag (mention, channel or custom emoji).
@@ -179,15 +197,78 @@ fn tokenize(line: &str, rc: &RichCtx) -> Vec<Tok> {
     let mut out = Vec::new();
     let chars: Vec<char> = line.chars().collect();
     let mut buf = String::new();
+    let mut sty = Sty::default();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        // `inline code`: nothing inside it is parsed
+        if c == '`' && (sty.code || closes(&chars, i + 1, &['`'])) {
+            push_text(&mut out, &buf, sty);
+            buf.clear();
+            sty.code = !sty.code;
+            i += 1;
+            continue;
+        }
+        if sty.code {
+            buf.push(c);
+            i += 1;
+            continue;
+        }
+        // **bold**, __underline__, ~~strike~~, ||spoiler||
+        let mut toggled = false;
+        for (m, which) in [("**", 0), ("__", 1), ("~~", 2), ("||", 3)] {
+            let mk: Vec<char> = m.chars().collect();
+            if chars[i..].starts_with(&mk) {
+                let on = match which {
+                    0 => sty.bold,
+                    1 => sty.underline,
+                    2 => sty.strike,
+                    _ => sty.spoiler,
+                };
+                if on || closes(&chars, i + 2, &mk) {
+                    push_text(&mut out, &buf, sty);
+                    buf.clear();
+                    match which {
+                        0 => sty.bold = !on,
+                        1 => sty.underline = !on,
+                        2 => sty.strike = !on,
+                        _ => sty.spoiler = !on,
+                    }
+                    i += 2;
+                    toggled = true;
+                    break;
+                }
+            }
+        }
+        if toggled {
+            continue;
+        }
+        // *italic* / _italic_ (underscores only around whole words)
+        if c == '*' || c == '_' {
+            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric() || c == '*';
+            let next = chars.get(i + 1).copied();
+            let opening = !sty.italic
+                && prev_ok
+                && next.map(|n| !n.is_whitespace()).unwrap_or(false)
+                && closes(&chars, i + 1, &[c]);
+            let closing = sty.italic
+                && i > 0
+                && !chars[i - 1].is_whitespace()
+                && (c == '*' || next.map(|n| !n.is_alphanumeric()).unwrap_or(true));
+            if opening || closing {
+                push_text(&mut out, &buf, sty);
+                buf.clear();
+                sty.italic = !sty.italic;
+                i += 1;
+                continue;
+            }
+        }
         // <@id>, <#id>, <:name:id>
         if c == '<' {
             if let Some(end) = chars[i + 1..].iter().position(|x| *x == '>') {
                 let inner: String = chars[i + 1..i + 1 + end].iter().collect();
                 if let Some(tok) = parse_tag(&inner, rc) {
-                    push_text(&mut out, &buf);
+                    push_text(&mut out, &buf, sty);
                     buf.clear();
                     out.push(tok);
                     i += end + 2;
@@ -205,7 +286,7 @@ fn tokenize(line: &str, rc: &RichCtx) -> Vec<Tok> {
                     .position(|x| x.is_whitespace())
                     .map(|p| i + p)
                     .unwrap_or(chars.len());
-                push_text(&mut out, &buf);
+                push_text(&mut out, &buf, sty);
                 buf.clear();
                 out.push(Tok::Link(chars[i..end].iter().collect()));
                 i = end;
@@ -218,7 +299,7 @@ fn tokenize(line: &str, rc: &RichCtx) -> Vec<Tok> {
             for word in ["@everyone", "@here"] {
                 let w: Vec<char> = word.chars().collect();
                 if chars[i..].starts_with(&w) {
-                    push_text(&mut out, &buf);
+                    push_text(&mut out, &buf, sty);
                     buf.clear();
                     out.push(Tok::Mention(word.to_string()));
                     i += w.len();
@@ -234,7 +315,7 @@ fn tokenize(line: &str, rc: &RichCtx) -> Vec<Tok> {
         if !chars[i].is_ascii() || chars[i].is_ascii_digit() || chars[i] == '#' || chars[i] == '*' {
             if let Some(len) = emoji_len(&chars, i) {
                 let seq: String = chars[i..i + len].iter().collect();
-                push_text(&mut out, &buf);
+                push_text(&mut out, &buf, sty);
                 buf.clear();
                 out.push(Tok::Emoji {
                     code: twemoji_code(&seq),
@@ -247,8 +328,33 @@ fn tokenize(line: &str, rc: &RichCtx) -> Vec<Tok> {
         buf.push(chars[i]);
         i += 1;
     }
-    push_text(&mut out, &buf);
+    push_text(&mut out, &buf, sty);
     out
+}
+
+/// Line-level markdown: headings, quotes and bullet lists.
+#[derive(Clone, Copy)]
+enum LineKind {
+    Plain,
+    Heading(u8),
+    Quote,
+    Bullet,
+}
+
+fn line_kind(line: &str) -> (LineKind, &str) {
+    if let Some(r) = line.strip_prefix("### ") {
+        (LineKind::Heading(3), r)
+    } else if let Some(r) = line.strip_prefix("## ") {
+        (LineKind::Heading(2), r)
+    } else if let Some(r) = line.strip_prefix("# ") {
+        (LineKind::Heading(1), r)
+    } else if let Some(r) = line.strip_prefix("> ") {
+        (LineKind::Quote, r)
+    } else if let Some(r) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        (LineKind::Bullet, r)
+    } else {
+        (LineKind::Plain, line)
+    }
 }
 
 // ------------------------------------------------------------------ rendering
@@ -285,77 +391,172 @@ pub fn render(ui: &mut egui::Ui, rc: &RichCtx, text: &str, faded: bool) {
 fn render_text(ui: &mut egui::Ui, rc: &RichCtx, text: &str, faded: bool) {
     let p = rc.pal;
     let color = if faded { p.text_faint } else { p.text_chat };
-    let simple =
-        !text.contains('<') && !text.contains("http") && !text.contains('@') && !has_emoji(text);
+    let simple = !text.contains(['<', '@', '*', '_', '~', '|', '`', '>', '#', '-'])
+        && !text.contains("http")
+        && !has_emoji(text);
     if simple {
         ui.label(RichText::new(text).color(color));
         return;
     }
-    let lines: Vec<Vec<Tok>> = text.lines().map(|l| tokenize(l, rc)).collect();
+    let lines: Vec<(LineKind, Vec<Tok>)> = text
+        .lines()
+        .map(|l| {
+            let (kind, rest) = line_kind(l);
+            (kind, tokenize(rest, rc))
+        })
+        .collect();
     // A message that's only emojis shows them big, like the official app.
     let emoji_count: usize = lines
         .iter()
-        .flatten()
+        .flat_map(|(_, t)| t)
         .filter(|t| matches!(t, Tok::Emoji { .. } | Tok::Custom { .. }))
         .count();
     let only_emoji = emoji_count > 0
         && emoji_count <= 27
-        && lines.iter().flatten().all(|t| match t {
-            Tok::Text(s) => s.trim().is_empty(),
+        && lines.iter().flat_map(|(_, t)| t).all(|t| match t {
+            Tok::Text(s, _) => s.trim().is_empty(),
             Tok::Emoji { .. } | Tok::Custom { .. } => true,
             _ => false,
         });
-    let size = if only_emoji { 44.0 } else { 20.0 };
 
-    for toks in lines {
+    for (kind, toks) in lines {
         if toks.is_empty() {
-            ui.label("");
+            ui.add_space(6.0);
             continue;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for tok in toks {
-                match tok {
-                    Tok::Text(t) => {
-                        ui.label(RichText::new(t).color(color));
-                    }
-                    Tok::Mention(m) => {
-                        ui.label(
-                            RichText::new(m)
-                                .color(p.brand_light)
-                                .background_color(p.brand.linear_multiply(0.3)),
-                        );
-                    }
-                    Tok::Link(url) => {
-                        ui.hyperlink(url);
-                    }
-                    Tok::Custom { id, name, animated } => {
-                        match rc.images.custom_emoji(&id, animated) {
-                            Some(tex) => {
-                                ui.add(egui::Image::new((tex.id(), Vec2::splat(size))))
-                                    .on_hover_text(format!(":{name}:"));
-                            }
-                            None => {
-                                ui.label(RichText::new(format!(":{name}:")).color(color));
-                            }
-                        }
-                    }
-                    Tok::Emoji { text, code: _ } => {
-                        if rc.images.enabled {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-                            crate::extras::paint_emoji(ui, rc.images, rect, &text);
-                        } else {
-                            ui.label(
-                                RichText::new(text)
-                                    .size(if only_emoji { 32.0 } else { 15.0 })
-                                    .color(color),
-                            );
-                        }
+        let (text_size, bold_all) = match kind {
+            LineKind::Heading(1) => (22.0, true),
+            LineKind::Heading(2) => (19.0, true),
+            LineKind::Heading(_) => (16.5, true),
+            _ => (14.0, false),
+        };
+        let size = if only_emoji {
+            44.0
+        } else {
+            (text_size + 6.0_f32).max(20.0)
+        };
+        let draw = |ui: &mut egui::Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if matches!(kind, LineKind::Bullet) {
+                    ui.label(RichText::new("  •  ").color(p.text_muted).size(text_size));
+                }
+                for tok in toks {
+                    render_tok(ui, rc, tok, color, text_size, bold_all, size, only_emoji);
+                }
+            });
+        };
+        match kind {
+            LineKind::Quote => {
+                ui.horizontal(|ui| {
+                    let (bar, _) =
+                        ui.allocate_exact_size(Vec2::new(4.0, 20.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar, 2.0, p.text_faint.linear_multiply(0.6));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| draw(ui));
+                });
+            }
+            LineKind::Heading(_) => {
+                ui.add_space(4.0);
+                draw(ui);
+                ui.add_space(2.0);
+            }
+            _ => draw(ui),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tok(
+    ui: &mut egui::Ui,
+    rc: &RichCtx,
+    tok: Tok,
+    color: egui::Color32,
+    text_size: f32,
+    bold_all: bool,
+    size: f32,
+    only_emoji: bool,
+) {
+    let p = rc.pal;
+    match tok {
+        Tok::Text(t, st) => {
+            let mut rt = RichText::new(t.clone()).size(text_size).color(color);
+            if st.bold || bold_all {
+                rt = rt.family(crate::fonts::bold_family()).color(p.text_primary);
+            }
+            if st.italic {
+                rt = rt.italics();
+            }
+            if st.underline {
+                rt = rt.underline();
+            }
+            if st.strike {
+                rt = rt.strikethrough();
+            }
+            if st.code {
+                rt = rt
+                    .monospace()
+                    .size(text_size - 1.0)
+                    .background_color(p.code_bg);
+            }
+            if st.spoiler {
+                // hidden behind a dark block until clicked
+                let id = ui.next_auto_id().with(&t);
+                let shown = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+                if shown {
+                    ui.label(rt.background_color(p.bg_tertiary));
+                } else {
+                    let r = ui
+                        .add(
+                            egui::Label::new(
+                                rt.color(egui::Color32::TRANSPARENT)
+                                    .background_color(p.bg_header),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Spoiler: click to show");
+                    if r.clicked() {
+                        ui.data_mut(|d| d.insert_temp(id, true));
                     }
                 }
+            } else {
+                ui.label(rt);
             }
-        });
+        }
+        Tok::Mention(m) => {
+            ui.label(
+                RichText::new(format!(" {m} "))
+                    .size(text_size)
+                    .color(p.brand_light)
+                    .background_color(p.brand.linear_multiply(0.3)),
+            );
+        }
+        Tok::Link(url) => {
+            ui.hyperlink(url);
+        }
+        Tok::Custom { id, name, animated } => match rc.images.custom_emoji(&id, animated) {
+            Some(tex) => {
+                ui.add(egui::Image::new((tex.id(), Vec2::splat(size))))
+                    .on_hover_text(format!(":{name}:"));
+            }
+            None => {
+                ui.label(RichText::new(format!(":{name}:")).color(color));
+            }
+        },
+        Tok::Emoji { text, code: _ } => {
+            if rc.images.enabled {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+                crate::extras::paint_emoji(ui, rc.images, rect, &text);
+            } else {
+                ui.label(
+                    RichText::new(text)
+                        .size(if only_emoji { 32.0 } else { 15.0 })
+                        .color(color),
+                );
+            }
+        }
     }
 }
 

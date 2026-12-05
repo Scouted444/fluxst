@@ -17,10 +17,12 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 7] = [
+const SCENES: [&str; 9] = [
     "chat-dark",
     "emoji-picker",
+    "switcher",
     "settings-appearance",
+    "settings-chat",
     "chat-light",
     "chat-midnight",
     "server-menu",
@@ -164,6 +166,14 @@ impl App {
             "timestamp": ts(1), "content": "",
             "attachments": [{"filename": "sunset.jpg", "url": "https://picsum.photos/id/1015/640/400.jpg",
                 "content_type": "image/jpeg", "size": 120000, "width": 640, "height": 400}]}));
+        list[6]["reactions"] = json!([
+            {"emoji": {"name": "🎉"}, "count": 4, "me": true},
+            {"emoji": {"name": "🔥"}, "count": 2, "me": false},
+        ]);
+        list[1]["reactions"] = json!([{"emoji": {"name": "😮"}, "count": 3, "me": false}]);
+        list[3]["content"] = json!("ok who broke the **build** 👀 _again_ ||it was me||");
+        list[4]["content"] =
+            json!("not me this time, `cargo build` is green ✅\n> the best kind of green");
         let messages: Vec<Message> = list.iter().filter_map(parse_message).collect();
         self.injected.push_back(Ev::History {
             channel_id: "301".into(),
@@ -262,10 +272,16 @@ impl App {
         self.ex.emoji_open = false;
         self.ex.server_menu = false;
         self.settings_open = false;
+        self.switcher = None;
         self.screen = Screen::Main;
         match name {
             "chat-dark" => self.cfg.prefs.theme = ThemeChoice::Dark,
             "emoji-picker" => self.ex.emoji_open = true,
+            "switcher" => self.switcher = Some(("gen".into(), 0)),
+            "settings-chat" => {
+                self.settings_open = true;
+                self.st.page = crate::settings::Page::Chat;
+            }
             "settings-appearance" => {
                 self.settings_open = true;
                 self.st.page = crate::settings::Page::Appearance;

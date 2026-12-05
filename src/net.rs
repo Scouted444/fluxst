@@ -112,6 +112,13 @@ pub enum Cmd {
     ResolveApp(String),
     /// download (or read the cached) emoji name list, for FrankMoji/OpenMoji file names
     FetchEmojiNames,
+    /// add or remove your reaction; `emoji` is "😀" or "name:id"
+    React {
+        channel_id: String,
+        message_id: String,
+        emoji: String,
+        add: bool,
+    },
     /// Set (or clear with null) your custom status.
     SetCustomStatus(Value),
     Logout,
@@ -266,6 +273,19 @@ pub enum Ev {
     },
     Rpc(crate::rpc::RpcEvent),
     EmojiNames(crate::images::EmojiNames),
+    Reaction {
+        channel_id: String,
+        message_id: String,
+        user_id: String,
+        name: String,
+        id: Option<String>,
+        animated: bool,
+        add: bool,
+    },
+    ReactionsCleared {
+        channel_id: String,
+        message_id: String,
+    },
     GuildUpsert {
         guild: Guild,
         users: Vec<User>,
@@ -888,6 +908,21 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {}", e.message))),
             }
         }
+        Cmd::React {
+            channel_id,
+            message_id,
+            emoji,
+            add,
+        } => {
+            let path = format!(
+                "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                url_encode(&emoji)
+            );
+            let method = if add { Method::PUT } else { Method::DELETE };
+            if let Err(e) = api.call(method, &path, None).await {
+                out.send(Ev::Toast(format!("Couldn't react: {}", e.message)));
+            }
+        }
         Cmd::Delete {
             channel_id,
             message_id,
@@ -1103,6 +1138,19 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
 }
 
 // ---------------------------------------------------------------- images
+
+/// Percent-encode a URL path segment.
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 fn emoji_names_cache() -> Option<std::path::PathBuf> {
     Some(dirs::cache_dir()?.join("fluxst").join("emoji-names.json"))
@@ -2036,6 +2084,34 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
         "MESSAGE_UPDATE" => {
             if let Some(m) = parse_message(d) {
                 out.send(Ev::MessageEdited(m));
+            }
+        }
+        "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+            if let (Some(channel_id), Some(message_id), Some(user_id), Some(e)) = (
+                s(d, "channel_id"),
+                s(d, "message_id"),
+                s(d, "user_id"),
+                d.get("emoji"),
+            ) {
+                let add = name == "MESSAGE_REACTION_ADD";
+                let (ename, id, animated) = parse_reaction_emoji(e);
+                out.send(Ev::Reaction {
+                    channel_id,
+                    message_id,
+                    user_id,
+                    name: ename,
+                    id,
+                    animated,
+                    add,
+                });
+            }
+        }
+        "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+            if let (Some(channel_id), Some(message_id)) = (s(d, "channel_id"), s(d, "message_id")) {
+                out.send(Ev::ReactionsCleared {
+                    channel_id,
+                    message_id,
+                });
             }
         }
         "MESSAGE_DELETE" => {

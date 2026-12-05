@@ -13,6 +13,7 @@ mod icons;
 mod images;
 mod model;
 mod net;
+mod notify;
 mod presence;
 mod rich;
 mod rpc;

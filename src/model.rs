@@ -134,6 +134,44 @@ pub struct ReplyPreview {
     pub snippet: String,
 }
 
+/// One emoji's reactions on a message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reaction {
+    /// the Unicode emoji, or the custom emoji's name
+    pub name: String,
+    /// set for custom server emojis
+    pub id: Option<String>,
+    pub animated: bool,
+    pub count: u32,
+    /// whether you reacted with it
+    pub me: bool,
+}
+
+impl Reaction {
+    /// The form the API wants in the URL: "😀" or "name:id".
+    pub fn api_form(&self) -> String {
+        match &self.id {
+            Some(id) => format!("{}:{id}", self.name),
+            None => self.name.clone(),
+        }
+    }
+    pub fn same_emoji(&self, name: &str, id: Option<&str>) -> bool {
+        match (&self.id, id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.name == name,
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_reaction_emoji(e: &Value) -> (String, Option<String>, bool) {
+    (
+        s(e, "name").unwrap_or_default(),
+        s(e, "id").filter(|x| !x.is_empty()),
+        e.get("animated").and_then(Value::as_bool).unwrap_or(false),
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Message {
     pub id: String,
@@ -146,6 +184,7 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     pub embeds: Vec<Embed>,
     pub reply: Option<ReplyPreview>,
+    pub reactions: Vec<Reaction>,
     pub nonce: Option<String>,
     pub has_content: bool,
     // local-only state
@@ -309,8 +348,27 @@ pub fn parse_message(v: &Value) -> Option<Message> {
                 .to_string(),
             snippet: truncate(&s(r, "content").unwrap_or_default().replace('\n', " "), 90),
         });
+    let reactions = v
+        .get("reactions")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    let (name, id, animated) = parse_reaction_emoji(r.get("emoji")?);
+                    Some(Reaction {
+                        name,
+                        id,
+                        animated,
+                        count: r.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
+                        me: r.get("me").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let content = s(v, "content");
     Some(Message {
+        reactions,
         id,
         channel_id,
         author: v.get("author").map(parse_user).unwrap_or_default(),

@@ -38,6 +38,9 @@ pub enum Icon {
     Pencil,
     Sparkle,
     Home,
+    Copy,
+    Pin,
+    Bolt,
 }
 
 /// A point inside `r`, with x/y given from 0 to 1.
@@ -317,6 +320,43 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                     Stroke::NONE,
                 ));
             }
+        }
+        Icon::Copy => {
+            let a = Rect::from_min_max(at(r, 0.3, 0.3), at(r, 0.85, 0.85));
+            painter.rect_stroke(a, w * 0.08, st);
+            line(vec![
+                at(r, 0.2, 0.68),
+                at(r, 0.15, 0.68),
+                at(r, 0.15, 0.15),
+                at(r, 0.68, 0.15),
+                at(r, 0.68, 0.2),
+            ]);
+        }
+        Icon::Pin => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    at(r, 0.35, 0.15),
+                    at(r, 0.65, 0.15),
+                    at(r, 0.6, 0.45),
+                    at(r, 0.4, 0.45),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            seg(at(r, 0.22, 0.55), at(r, 0.78, 0.55));
+            seg(at(r, 0.5, 0.55), at(r, 0.5, 0.9));
+        }
+        Icon::Bolt => {
+            painter.add(Shape::convex_polygon(
+                vec![at(r, 0.58, 0.08), at(r, 0.22, 0.56), at(r, 0.5, 0.56)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![at(r, 0.5, 0.44), at(r, 0.78, 0.44), at(r, 0.42, 0.92)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Home => {
             line(vec![at(r, 0.15, 0.48), at(r, 0.5, 0.16), at(r, 0.85, 0.48)]);

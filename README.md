@@ -32,6 +32,14 @@ yourself.
 - Colour emojis everywhere, including the message box, in your choice of style:
   Twemoji (default), FrankMoji, OpenMoji or Noto
 - Hand-drawn vector icons and smooth hover/fade animations (can be turned off)
+- Reactions: see them, click to add or remove yours, quick reactions on hover
+- Markdown: **bold**, *italic*, __underline__, ~~strike~~, `code`, ||spoilers||,
+  headings, quotes and lists
+- Desktop notifications for DMs and mentions, red mention badges, unread count in the title
+- Member list with online/offline groups and status dots
+- Ctrl+K quick switcher, Ctrl+F channel search, Alt+Up/Down to change channel,
+  Up to edit your last message
+- Date dividers, coloured names and a hover toolbar on every message
 
 ### Why the RAM stays low
 

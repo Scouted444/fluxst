@@ -31,6 +31,9 @@ pub struct Prefs {
     pub emoji_style: EmojiStyle,
     /// hover/fade/slide animations
     pub animations: bool,
+    /// desktop notifications for DMs and mentions
+    pub notifications: bool,
+    pub notification_sound: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -90,6 +93,8 @@ impl Default for Prefs {
             accent: None,
             emoji_style: EmojiStyle::Twemoji,
             animations: true,
+            notifications: true,
+            notification_sound: true,
         }
     }
 }

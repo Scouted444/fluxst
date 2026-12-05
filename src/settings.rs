@@ -1596,6 +1596,58 @@ impl App {
             "Show typing indicators",
             "See when other people are typing.",
         );
+        divider(ui, &p);
+        field_label(ui, &p, "Notifications");
+        ui.add_space(6.0);
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.notifications,
+            "Desktop notifications",
+            "Pop up a notification for DMs and messages that mention you while you're looking elsewhere. Muted while you're on Do Not Disturb.",
+        );
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.notification_sound,
+            "Notification sound",
+            "Play the system sound with each notification.",
+        );
+        if ui.button("Send a test notification").clicked() {
+            crate::notify::show(
+                "Fluxst".into(),
+                "Notifications are working 🎉".into(),
+                self.cfg.prefs.notification_sound,
+            );
+        }
+        divider(ui, &p);
+        field_label(ui, &p, "Keyboard shortcuts");
+        ui.add_space(6.0);
+        card(ui, &p, |ui| {
+            egui::Grid::new("shortcuts")
+                .num_columns(2)
+                .spacing(Vec2::new(24.0, 8.0))
+                .show(ui, |ui| {
+                    for (keys, what) in [
+                        ("Ctrl + K", "Jump to a channel or conversation"),
+                        ("Ctrl + F", "Search the open channel"),
+                        ("Alt + Up / Down", "Previous / next channel"),
+                        ("Up (in an empty message box)", "Edit your last message"),
+                        ("Ctrl + ,", "Open settings"),
+                        ("Esc", "Close pop-ups, cancel reply or edit"),
+                        ("Shift + Enter", "New line"),
+                    ] {
+                        ui.label(
+                            RichText::new(keys)
+                                .monospace()
+                                .color(p.text_primary)
+                                .background_color(p.bg_tertiary),
+                        );
+                        ui.label(RichText::new(what).color(p.text_muted));
+                        ui.end_row();
+                    }
+                });
+        });
         if changed {
             self.cfg.save();
         }
