@@ -160,6 +160,9 @@ pub struct App {
     logo: Option<egui::TextureHandle>,
     /// full-size image viewer: (image url, link to open in the browser)
     lightbox: Option<(String, String)>,
+    jump_bottom: bool,
+    /// last channel opened per server ("" = DMs)
+    last_channel: HashMap<String, String>,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -237,6 +240,8 @@ impl App {
             show_members: true,
             logo: None,
             lightbox: None,
+            jump_bottom: false,
+            last_channel: HashMap::new(),
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -1004,7 +1009,35 @@ impl App {
         }
     }
 
+    /// Switch to a server (or Home with `None`) and open the channel you were
+    /// last in there, or its first text channel.
+    fn select_guild(&mut self, guild: Option<String>) {
+        self.selected_guild = guild.clone();
+        let key = guild.clone().unwrap_or_default();
+        let remembered = self
+            .last_channel
+            .get(&key)
+            .cloned()
+            .filter(|c| match &guild {
+                Some(_) => self.channel_in_selected_guild(c),
+                None => self.dms.iter().any(|d| &d.id == c),
+            });
+        let target = remembered.or_else(|| match &guild {
+            Some(_) => self.first_text_channel_of_selected(),
+            None => None,
+        });
+        match target {
+            Some(ch) => self.open_channel(ch),
+            None => self.selected_channel = None,
+        }
+    }
+
     fn open_channel(&mut self, id: String) {
+        let key = self
+            .find_channel(&id)
+            .and_then(|c| c.guild_id.clone())
+            .unwrap_or_default();
+        self.last_channel.insert(key, id.clone());
         self.unread.remove(&id);
         self.mentions.remove(&id);
         self.search = None;
@@ -1891,6 +1924,54 @@ impl App {
         if !dropped.is_empty() && self.selected_channel.is_some() {
             self.ex.attachments.extend(dropped);
         }
+        // big drop target while files are dragged over the window
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        let t = crate::anim::toggle(ctx, egui::Id::new("drop_overlay"), hovering > 0, 0.15);
+        if t > 0.01 && self.selected_channel.is_some() {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop"),
+            ));
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha((170.0 * t) as u8));
+            let card = egui::Rect::from_center_size(
+                screen.center(),
+                Vec2::new(380.0, 220.0) * (0.92 + 0.08 * t),
+            );
+            painter.rect_filled(card, 18.0, crate::theme::fade(p.brand, t));
+            painter.rect_stroke(
+                card.shrink(10.0),
+                12.0,
+                Stroke::new(2.0, crate::theme::fade(Color32::from_white_alpha(140), t)),
+            );
+            crate::icons::paint(
+                &painter,
+                egui::Rect::from_center_size(
+                    card.center() - Vec2::new(0.0, 36.0),
+                    Vec2::splat(48.0),
+                ),
+                crate::icons::Icon::File,
+                crate::theme::fade(Color32::WHITE, t),
+            );
+            painter.text(
+                card.center() + Vec2::new(0.0, 22.0),
+                Align2::CENTER_CENTER,
+                if hovering == 1 {
+                    "Drop to attach this file"
+                } else {
+                    "Drop to attach these files"
+                },
+                crate::fonts::bold(20.0),
+                crate::theme::fade(Color32::WHITE, t),
+            );
+            painter.text(
+                card.center() + Vec2::new(0.0, 50.0),
+                Align2::CENTER_CENTER,
+                "They'll be sent with your next message",
+                FontId::proportional(13.0),
+                crate::theme::fade(Color32::from_white_alpha(210), t),
+            );
+        }
         self.gif_picker(ctx);
         self.emoji_picker(ctx);
         self.add_server_dialog(ctx);
@@ -2118,6 +2199,21 @@ impl App {
                 let Some(entry) = self.messages.get(&channel_id) else {
                     return;
                 };
+                let is_dm = channel
+                    .as_ref()
+                    .map(|c| c.guild_id.is_none())
+                    .unwrap_or(false);
+                let dm_user = channel
+                    .as_ref()
+                    .filter(|c| c.kind == CH_DM)
+                    .and_then(|c| c.recipients.first())
+                    .map(|u| {
+                        let hash = u
+                            .avatar
+                            .clone()
+                            .or_else(|| self.users.get(&u.id).and_then(|x| x.avatar.clone()));
+                        (u.id.clone(), hash)
+                    });
                 let search = self
                     .search
                     .as_ref()
@@ -2133,14 +2229,76 @@ impl App {
                     images: &self.images,
                     fresh: &self.fresh,
                     search,
+                    title: &title,
+                    is_dm,
+                    dm_user,
                 };
-                egui::ScrollArea::vertical()
+                let mut area = egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
                     .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        action = message_list(ui, &view, entry, &mut self.edit_text, lookup);
-                    });
+                    .auto_shrink([false, false]);
+                if std::mem::take(&mut self.jump_bottom) {
+                    area = area.vertical_scroll_offset(1.0e9);
+                }
+                let out = area.show(ui, |ui| {
+                    action = message_list(ui, &view, entry, &mut self.edit_text, lookup);
+                });
+                // "Jump to present" when you've scrolled up a long way
+                let from_bottom =
+                    out.content_size.y - (out.state.offset.y + out.inner_rect.height());
+                let show = crate::anim::toggle(
+                    ui.ctx(),
+                    egui::Id::new("jump_pill"),
+                    from_bottom > 600.0,
+                    0.18,
+                );
+                if show > 0.01 {
+                    let pill = egui::Rect::from_center_size(
+                        egui::pos2(
+                            out.inner_rect.center().x,
+                            out.inner_rect.bottom() - 26.0 + 12.0 * (1.0 - show),
+                        ),
+                        Vec2::new(180.0, 34.0),
+                    );
+                    let resp = ui.interact(pill, egui::Id::new("jump_pill_btn"), Sense::click());
+                    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        pill.translate(Vec2::new(0.0, 3.0)),
+                        17.0,
+                        Color32::from_black_alpha((60.0 * show) as u8),
+                    );
+                    painter.rect_filled(
+                        pill,
+                        17.0,
+                        crate::theme::fade(
+                            crate::theme::lerp(p.brand, p.brand_light, 0.15 * h),
+                            show,
+                        ),
+                    );
+                    painter.text(
+                        pill.center() - Vec2::new(10.0, 0.0),
+                        Align2::CENTER_CENTER,
+                        "Jump to present",
+                        crate::fonts::bold(13.5),
+                        crate::theme::fade(Color32::WHITE, show),
+                    );
+                    crate::icons::paint(
+                        painter,
+                        egui::Rect::from_center_size(
+                            egui::pos2(pill.right() - 22.0, pill.center().y + 1.5 * h),
+                            Vec2::splat(14.0),
+                        ),
+                        crate::icons::Icon::ChevronDown,
+                        crate::theme::fade(Color32::WHITE, show),
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.jump_bottom = true;
+                    }
+                }
             });
 
         if let Some(a) = action {
@@ -2263,8 +2421,8 @@ impl App {
                                 logo.as_ref(),
                             );
                             badge(ui, &p, home.1, dm_pings);
-                            if home.0 {
-                                self.selected_guild = None;
+                            if home.0 && self.selected_guild.is_some() {
+                                self.select_guild(None);
                             }
                             ui.add_space(6.0);
                             let (r, _) =
@@ -2304,7 +2462,9 @@ impl App {
                                 ui.add_space(6.0);
                             }
                             if let Some(id) = clicked {
-                                self.selected_guild = Some(id);
+                                if self.selected_guild.as_deref() != Some(id.as_str()) {
+                                    self.select_guild(Some(id));
+                                }
                             }
                             if crate::extras::rail_plus(ui, &p) {
                                 self.ex.add_server = Some(Default::default());
@@ -2777,10 +2937,16 @@ impl App {
                     format!("Message {title}  (Ctrl+Enter to send)")
                 };
                 let mut clicked_send = false;
+                let focused = ui.memory(|m| m.has_focus(composer_id));
+                let glow = crate::anim::toggle(ui.ctx(), composer_id.with("glow"), focused, 0.18);
                 let resp = egui::Frame::none()
                     .fill(p.bg_textarea)
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .rounding(Rounding::same(12.0))
+                    .stroke(Stroke::new(
+                        1.0 + 0.5 * glow,
+                        crate::theme::lerp(p.bg_textarea, p.brand, 0.15 + 0.55 * glow),
+                    ))
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             // attach button on the left
@@ -3494,6 +3660,17 @@ fn group_channels(channels: &[Channel]) -> Vec<(Option<&Channel>, Vec<&Channel>)
     out
 }
 
+/// "Thursday, December 4, 2026 11:09 PM" for tooltips.
+fn full_time(ts: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%A, %B %-d, %Y %-I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn format_time(ts: &str, h24: bool, short: bool) -> String {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(t) => {
@@ -3503,6 +3680,8 @@ fn format_time(ts: &str, h24: bool, short: bool) -> String {
                 local.format(clock).to_string()
             } else if local.date_naive() == chrono::Local::now().date_naive() {
                 local.format(&format!("Today at {clock}")).to_string()
+            } else if Some(local.date_naive()) == chrono::Local::now().date_naive().pred_opt() {
+                local.format(&format!("Yesterday at {clock}")).to_string()
             } else {
                 local.format(&format!("%m/%d/%Y {clock}")).to_string()
             }
@@ -3579,6 +3758,10 @@ struct ListView<'a> {
     images: &'a Images,
     fresh: &'a HashMap<String, Instant>,
     search: Option<String>,
+    title: &'a str,
+    is_dm: bool,
+    /// the other person in a 1-on-1 DM: (id, avatar hash)
+    dm_user: Option<(String, Option<String>)>,
 }
 
 fn message_list(
@@ -3591,33 +3774,87 @@ fn message_list(
     let p = v.pal;
     let channel_id = v.channel_id;
     let mut action = None;
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        if entry.loading {
-            ui.spinner();
-            ui.label(RichText::new("Loading messages…").color(p.text_muted));
-        } else if !entry.reached_start && !entry.list.is_empty() {
-            if ui.button("Load older messages").clicked() {
+
+    // ---- top of the channel: welcome banner, "load older", or skeletons
+    if entry.reached_start && v.search.is_none() {
+        channel_welcome(ui, v);
+    } else if !entry.list.is_empty() && !entry.loading {
+        ui.add_space(14.0);
+        ui.vertical_centered(|ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(190.0, 30.0), Sense::click());
+            let h = crate::anim::hover(ui, resp.id, resp.hovered());
+            ui.painter().rect(
+                r,
+                15.0,
+                crate::theme::lerp(p.bg_secondary_alt, p.bg_tertiary, h),
+                Stroke::new(1.0, p.border),
+            );
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Load older messages",
+                crate::fonts::bold(13.0),
+                crate::theme::lerp(p.text_muted, p.text_primary, h),
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 action = Some(MsgAction::LoadOlder(channel_id.to_string()));
             }
-        } else if entry.reached_start {
-            ui.label(
-                RichText::new("This is the beginning of the conversation.").color(p.text_faint),
-            );
+        });
+    }
+    if entry.loading {
+        if entry.list.is_empty() {
+            skeleton_rows(ui, p);
+        } else {
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| ui.spinner());
         }
-    });
+    }
     if let Some(e) = &entry.error {
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             ui.label(RichText::new(format!("Couldn't load messages: {e}")).color(p.danger));
         });
     }
-    ui.add_space(8.0);
+    if let Some(q) = &v.search {
+        let hits = entry
+            .list
+            .iter()
+            .filter(|m| {
+                m.content.to_lowercase().contains(q.as_str())
+                    || m.author_name().to_lowercase().contains(q.as_str())
+            })
+            .count();
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new(match hits {
+                    0 => format!("No loaded messages match \"{q}\""),
+                    1 => "1 result".to_string(),
+                    n => format!("{n} results"),
+                })
+                .font(crate::fonts::bold(13.0))
+                .color(p.text_muted),
+            );
+        });
+    }
 
     let compact = v.prefs.compact;
     let avatars = v.prefs.show_avatars && !compact;
-    let gutter = if avatars { 56.0 } else { 0.0 };
+    // where message text starts
+    let gutter = if avatars { 72.0 } else { 16.0 };
+
+    // The toolbar that was showing last frame: it "owns" the pointer while
+    // you move onto it, so neighbouring messages don't grab it too.
+    let tb_id = egui::Id::new(("fluxst_toolbar", channel_id));
+    let prev_owner: Option<(String, egui::Rect)> = ui.data(|d| d.get_temp(tb_id));
+    ui.data_mut(|d| d.remove::<(String, egui::Rect)>(tb_id));
+    let pointer = ui.ctx().pointer_hover_pos();
+    let clip = ui.clip_rect();
 
     let mut prev: Option<&Message> = None;
     let base_opacity = ui.opacity();
@@ -3642,38 +3879,16 @@ fn message_list(
             ui.add_space(10.0 * (1.0 - fade));
         }
         ui.set_opacity(base_opacity * fade);
+
         // a divider whenever the day changes
         let day = local_day(&m.timestamp);
         let new_day = day.is_some() && day != last_day;
         if new_day {
             last_day = day;
-            ui.add_space(12.0);
-            let (r, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
-            let label = day
-                .map(|d| d.format("%B %-d, %Y").to_string())
-                .unwrap_or_default();
-            let g = ui
-                .painter()
-                .layout_no_wrap(label, crate::fonts::bold(11.5), p.text_faint);
-            let cx = r.center().x;
-            let half = g.size().x / 2.0 + 10.0;
-            let y = r.center().y;
-            ui.painter().line_segment(
-                [egui::pos2(r.left() + 16.0, y), egui::pos2(cx - half, y)],
-                Stroke::new(1.0, p.border),
-            );
-            ui.painter().line_segment(
-                [egui::pos2(cx + half, y), egui::pos2(r.right() - 16.0, y)],
-                Stroke::new(1.0, p.border),
-            );
-            ui.painter().galley(
-                egui::pos2(cx - g.size().x / 2.0, y - g.size().y / 2.0),
-                g,
-                p.text_faint,
-            );
+            day_divider(ui, p, day);
         }
         let grouped = !new_day
+            && !compact
             && prev
                 .map(|q| {
                     q.author.id == m.author.id
@@ -3682,134 +3897,135 @@ fn message_list(
                 })
                 .unwrap_or(false);
         prev = Some(m);
-        if !grouped && !compact {
-            ui.add_space(10.0);
-        }
+        ui.add_space(if grouped || compact { 0.0 } else { 14.0 });
+
         let is_editing = v
             .editing
             .as_ref()
             .map(|(c, id)| c == channel_id && id == &m.id)
             .unwrap_or(false);
+        let mine = m.author.id == v.me_id;
+        let pings_me = !m.pending && mentions_user(&m.content, v.me_id);
 
-        // reserve a background slot so we can highlight the row on hover
+        // background slot (hover / mention tint), filled in once we know the row size
         let bg = ui.painter().add(Shape::Noop);
-        let row = ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            if avatars {
-                if grouped {
-                    ui.add_space(gutter - 16.0);
-                } else {
-                    let hash =
-                        m.author.avatar.as_deref().or_else(|| {
-                            v.users.get(&m.author.id).and_then(|u| u.avatar.as_deref())
-                        });
-                    let tex = v.images.user(&m.author.id, hash, 64);
-                    avatar(ui, &m.author.id, m.author_name(), 40.0, tex.as_ref());
-                    ui.add_space(gutter - 16.0 - 40.0 - 8.0);
-                }
-            }
+        let top = ui.cursor().top();
+        let row_left = ui.max_rect().left();
+        let row_right = ui.max_rect().right();
+        let text_w = (row_right - row_left - gutter - 24.0).max(120.0);
+
+        // right-click target: registered *before* the content (using last frame's
+        // rectangle) so links, names and buttons inside the message stay clickable
+        let row_id = egui::Id::new(("fluxst_row", channel_id, &m.id));
+        let last_rect: Option<egui::Rect> = ui.data(|d| d.get_temp(row_id));
+        let row_resp = last_rect.map(|r| ui.interact(r, row_id, Sense::click()));
+
+        let inner = ui.horizontal(|ui| {
+            ui.add_space(gutter);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if compact {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, true))
-                                .small()
-                                .color(p.text_faint),
-                        );
-                        let name = ui.add(
-                            egui::Label::new(
-                                RichText::new(m.author_name())
-                                    .family(crate::fonts::bold_family())
-                                    .size(14.5)
-                                    .color(name_color(&m.author.id, p)),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        if name
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            action = Some(MsgAction::ShowUser(m.author.id.clone()));
-                        }
-                    });
-                } else if !grouped {
-                    ui.horizontal(|ui| {
-                        let name = ui.add(
-                            egui::Label::new(
-                                RichText::new(m.author_name())
-                                    .family(crate::fonts::bold_family())
-                                    .size(14.5)
-                                    .color(name_color(&m.author.id, p)),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        if name
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            action = Some(MsgAction::ShowUser(m.author.id.clone()));
-                        }
-                        ui.label(
-                            RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, false))
-                                .small()
-                                .color(p.text_faint),
-                        );
-                    });
-                }
+                ui.set_max_width(text_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add_space(2.0);
+                // reply preview with a curved connector up from the avatar
                 if let Some(r) = &m.reply {
+                    let y = ui.cursor().top() + 8.0;
+                    if avatars {
+                        let x0 = row_left + 36.0;
+                        let x1 = row_left + gutter - 6.0;
+                        let stroke = Stroke::new(2.0, p.text_faint.linear_multiply(0.5));
+                        let mut pts = vec![egui::pos2(x0, y + 14.0)];
+                        pts.extend((0..=6).map(|k| {
+                            let a =
+                                std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                            egui::pos2(x0 + 6.0 + 6.0 * a.cos(), y + 6.0 + 6.0 * a.sin())
+                        }));
+                        pts.push(egui::pos2(x1, y));
+                        ui.painter().add(Shape::line(pts, stroke));
+                    }
                     ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        crate::icons::paint(
-                            ui.painter(),
-                            ir,
-                            crate::icons::Icon::Reply,
-                            p.text_faint,
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (ar, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        let rid = v
+                            .users
+                            .values()
+                            .find(|u| u.name() == r.author || u.username == r.author)
+                            .map(|u| (u.id.clone(), u.avatar.clone()));
+                        match &rid {
+                            Some((id, hash)) => {
+                                let tex = v.images.user(id, hash.as_deref(), 64);
+                                paint_avatar(ui, ar, id, &r.author, tex.as_ref());
+                            }
+                            None => crate::icons::paint(
+                                ui.painter(),
+                                ar,
+                                crate::icons::Icon::Reply,
+                                p.text_faint,
+                            ),
+                        }
+                        let color = rid
+                            .as_ref()
+                            .map(|(id, _)| name_color(id, p))
+                            .unwrap_or(p.text_secondary);
+                        ui.label(
+                            RichText::new(format!("@{}", r.author))
+                                .font(crate::fonts::bold(12.5))
+                                .color(color),
                         );
                         ui.label(
-                            RichText::new(format!("@{}  {}", r.author, r.snippet))
-                                .small()
+                            RichText::new(truncate(&r.snippet.replace('\n', " "), 90))
+                                .size(12.5)
                                 .color(p.text_muted),
                         );
                     });
                 }
-                if is_editing {
-                    egui::Frame::none()
-                        .fill(p.bg_textarea)
-                        .rounding(6.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(edit_text)
-                                    .frame(false)
-                                    .desired_rows(1)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
+                // name + time
+                if !grouped {
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Label::new(RichText::new("save").small().color(p.link))
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            action = Some(MsgAction::SaveEdit(
-                                channel_id.to_string(),
-                                m.id.clone(),
-                                edit_text.clone(),
-                            ));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if compact {
+                            ui.label(
+                                RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, true))
+                                    .size(11.5)
+                                    .color(p.text_faint),
+                            );
                         }
-                        if ui
-                            .add(
-                                egui::Label::new(RichText::new("cancel").small().color(p.link))
-                                    .sense(Sense::click()),
+                        let name = ui.add(
+                            egui::Label::new(
+                                RichText::new(m.author_name())
+                                    .family(crate::fonts::bold_family())
+                                    .size(15.0)
+                                    .color(name_color(&m.author.id, p)),
                             )
+                            .sense(Sense::click()),
+                        );
+                        if name.hovered() {
+                            let r = name.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left(), r.bottom() - 1.0),
+                                    egui::pos2(r.right(), r.bottom() - 1.0),
+                                ],
+                                Stroke::new(1.0, name_color(&m.author.id, p)),
+                            );
+                        }
+                        if name
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            action = Some(MsgAction::CancelEdit);
+                            action = Some(MsgAction::ShowUser(m.author.id.clone()));
+                        }
+                        if !compact {
+                            let t = ui.label(
+                                RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, false))
+                                    .size(11.5)
+                                    .color(p.text_faint),
+                            );
+                            t.on_hover_text(full_time(&m.timestamp));
                         }
                     });
+                }
+                if is_editing {
+                    edit_box(ui, p, channel_id, m, edit_text, &mut action);
                 } else if !m.content.is_empty() {
                     let rc = crate::rich::RichCtx {
                         pal: p,
@@ -3820,38 +4036,17 @@ fn message_list(
                     crate::rich::render(ui, &rc, &m.content, m.pending || m.failed);
                 }
                 if m.edited && !is_editing {
-                    ui.label(RichText::new("(edited)").small().color(p.text_faint));
+                    ui.label(RichText::new("(edited)").size(10.5).color(p.text_faint))
+                        .on_hover_text("This message was edited");
                 }
                 for a in &m.attachments {
-                    // images and GIFs show inline (scaled down); anything else is a link
+                    // images and GIFs show inline (scaled down); anything else is a file card
                     let shown = a.is_image() && a.size <= 12 * 1024 * 1024 && {
                         let url = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
                         media_block(ui, v.images, &url, &a.url, a.width, a.height, p)
                     };
                     if !shown {
-                        let size = human_size(a.size);
-                        let label = if size.is_empty() {
-                            a.filename.clone()
-                        } else {
-                            format!("{} ({size})", a.filename)
-                        };
-                        egui::Frame::none()
-                            .fill(p.bg_secondary_alt)
-                            .rounding(8.0)
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (ir, _) =
-                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                                    crate::icons::paint(
-                                        ui.painter(),
-                                        ir,
-                                        crate::icons::Icon::File,
-                                        p.brand_light,
-                                    );
-                                    ui.hyperlink_to(label, &a.url);
-                                });
-                            });
+                        file_card(ui, p, &a.filename, a.size, &a.url);
                     }
                 }
                 for e in &m.embeds {
@@ -3866,38 +4061,12 @@ fn message_list(
                         }
                         continue;
                     }
-                    egui::Frame::none()
-                        .fill(p.bg_secondary)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(10.0)
-                        .rounding(6.0)
-                        .show(ui, |ui| {
-                            ui.set_max_width(440.0);
-                            if let Some(t) = &e.title {
-                                match &e.url {
-                                    Some(u) => {
-                                        ui.hyperlink_to(RichText::new(t).strong(), u);
-                                    }
-                                    None => {
-                                        ui.label(RichText::new(t).strong().color(p.text_primary));
-                                    }
-                                }
-                            }
-                            if let Some(d) = &e.description {
-                                ui.label(RichText::new(d).small().color(p.text_secondary));
-                            }
-                            if let Some(img) = &e.image {
-                                let link = e.url.clone().unwrap_or_else(|| img.url.clone());
-                                media_block(
-                                    ui, v.images, &img.url, &link, img.width, img.height, p,
-                                );
-                            }
-                        });
+                    embed_card(ui, p, v.images, e);
                 }
                 if !m.reactions.is_empty() {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                         for r in &m.reactions {
                             if reaction_chip(ui, p, v.images, r).clicked() {
                                 action = Some(MsgAction::React(
@@ -3912,175 +4081,616 @@ fn message_list(
                 }
                 if m.failed {
                     let why = m.error.as_deref().unwrap_or("unknown error");
-                    ui.label(
-                        RichText::new(format!(
-                            "Couldn't send: {why}  (right-click to retry or remove)"
-                        ))
-                        .small()
-                        .color(p.danger),
-                    );
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        crate::icons::paint(ui.painter(), ir, crate::icons::Icon::Info, p.danger);
+                        ui.label(
+                            RichText::new(format!("Couldn't send: {why}. Right-click to retry."))
+                                .size(12.0)
+                                .color(p.danger),
+                        );
+                    });
                 } else if m.pending {
-                    ui.label(RichText::new("sending…").small().color(p.text_faint));
+                    ui.label(RichText::new("Sending…").size(11.0).color(p.text_faint));
                 }
+                ui.add_space(2.0);
             });
         });
 
-        let rect = row.response.rect.expand2(Vec2::new(0.0, 2.0));
         let full = egui::Rect::from_min_max(
-            egui::pos2(ui.max_rect().left(), rect.top()),
-            egui::pos2(ui.max_rect().right(), rect.bottom()),
+            egui::pos2(row_left, top),
+            egui::pos2(row_right, inner.response.rect.bottom() + 1.0),
         );
-        if !m.pending && mentions_user(&m.content, v.me_id) {
+        ui.data_mut(|d| d.insert_temp(row_id, full));
+
+        // avatar (painted, so it never shifts the text column)
+        if avatars && !grouped {
+            let hash = m
+                .author
+                .avatar
+                .as_deref()
+                .or_else(|| v.users.get(&m.author.id).and_then(|u| u.avatar.as_deref()));
+            let tex = v.images.user(&m.author.id, hash, 80);
+            let reply_shift = if m.reply.is_some() { 22.0 } else { 0.0 };
+            let av = egui::Rect::from_min_size(
+                egui::pos2(row_left + 16.0, top + 4.0 + reply_shift),
+                Vec2::splat(40.0),
+            );
+            let resp = ui.interact(av, ui.id().with(("av", &m.id)), Sense::click());
+            let lift = crate::anim::hover(ui, resp.id, resp.hovered());
+            paint_avatar(
+                ui,
+                av.translate(Vec2::new(0.0, -1.5 * lift)),
+                &m.author.id,
+                m.author_name(),
+                tex.as_ref(),
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                action = Some(MsgAction::ShowUser(m.author.id.clone()));
+            }
+        }
+
+        // which message owns the toolbar this frame
+        let bar_w = if mine { 236.0 } else { 172.0 };
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                row_right - bar_w - 16.0,
+                (full.top() - 16.0).max(clip.top() + 2.0),
+            ),
+            Vec2::new(bar_w, 34.0),
+        );
+        let ptr_in = |r: egui::Rect| {
+            pointer
+                .map(|pt| r.contains(pt) && clip.contains(pt))
+                .unwrap_or(false)
+        };
+        let owner_here = prev_owner
+            .as_ref()
+            .map(|(id, _)| id == &m.id)
+            .unwrap_or(false);
+        let other_bar = prev_owner
+            .as_ref()
+            .filter(|(id, _)| id != &m.id)
+            .map(|(_, r)| ptr_in(*r))
+            .unwrap_or(false);
+        let hovered_row = (ptr_in(full) && !other_bar) || (owner_here && ptr_in(bar_rect));
+
+        if pings_me {
             // messages that ping you get a tinted background and a bar on the left
+            let tint = if hovered_row { 0.13 } else { 0.09 };
             ui.painter().set(
                 bg,
-                Shape::rect_filled(full, 0.0, crate::theme::lerp(p.bg_primary, p.warning, 0.09)),
+                Shape::rect_filled(full, 0.0, crate::theme::lerp(p.bg_primary, p.warning, tint)),
             );
-            let bar = egui::Rect::from_min_size(full.min, Vec2::new(2.0, full.height()));
+            let bar = egui::Rect::from_min_size(full.min, Vec2::new(3.0, full.height()));
             ui.painter().rect_filled(bar, 0.0, p.warning);
-        }
-        // floating toolbar on the hovered message: quick reactions, reply, edit, delete
-        let bar_w = if m.author.id == v.me_id { 236.0 } else { 172.0 };
-        let bar_rect = egui::Rect::from_min_size(
-            egui::pos2(full.right() - bar_w - 18.0, full.top() - 14.0),
-            Vec2::new(bar_w, 32.0),
-        );
-        let hovered_row = ui.rect_contains_pointer(full) || ui.rect_contains_pointer(bar_rect);
-        if hovered_row && !mentions_user(&m.content, v.me_id) {
+        } else if hovered_row {
             ui.painter()
                 .set(bg, Shape::rect_filled(full, 0.0, p.hover_chat));
         }
-        let mine = m.author.id == v.me_id;
-        row.response.interact(Sense::click()).context_menu(|ui| {
-            if !m.pending && !m.failed {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for q in QUICK_REACTIONS {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                        let h = crate::anim::hover(ui, resp.id, resp.hovered());
-                        if h > 0.0 {
-                            ui.painter()
-                                .rect_filled(r, 6.0, crate::theme::fade(p.hover, 1.8 * h));
-                        }
-                        crate::extras::paint_emoji(ui, v.images, r.shrink(5.0 - 2.0 * h), q);
-                        if resp.clicked() {
-                            let mine = m.reactions.iter().any(|x| x.me && x.name == q);
-                            action = Some(MsgAction::React(
-                                channel_id.to_string(),
-                                m.id.clone(),
-                                q.to_string(),
-                                !mine,
-                            ));
-                            ui.close_menu();
-                        }
-                    }
-                });
-                ui.separator();
-            }
-            if !m.pending && !m.failed && ui.button("Reply").clicked() {
-                action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
-                ui.close_menu();
-            }
-            if m.failed && ui.button("Retry").clicked() {
-                action = Some(MsgAction::Retry(channel_id.to_string(), m.id.clone()));
-                ui.close_menu();
-            }
-            if ui.button("Copy Text").clicked() {
-                action = Some(MsgAction::Copy(m.content.clone()));
-                ui.close_menu();
-            }
-            if mine && !m.pending && !m.failed && ui.button("Edit Message").clicked() {
-                action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
-                ui.close_menu();
-            }
-            if (mine || m.failed)
-                && ui
-                    .button(RichText::new("Delete Message").color(p.danger))
-                    .clicked()
-            {
-                action = Some(MsgAction::Delete(channel_id.to_string(), m.id.clone()));
-                ui.close_menu();
-            }
-        });
-        if hovered_row && !m.pending && !m.failed && !is_editing {
-            ui.painter().rect_filled(
-                bar_rect.translate(Vec2::new(0.0, 2.0)),
-                8.0,
-                Color32::from_black_alpha(40),
+        // grouped messages show their time in the gutter on hover
+        if grouped && hovered_row && avatars {
+            ui.painter().text(
+                egui::pos2(row_left + gutter - 10.0, top + 11.0),
+                Align2::RIGHT_CENTER,
+                format_time(&m.timestamp, v.prefs.clock_24h, true),
+                FontId::proportional(10.5),
+                p.text_faint,
             );
-            ui.painter().rect(
-                bar_rect,
-                8.0,
-                p.bg_secondary_alt,
-                Stroke::new(1.0, p.border),
-            );
-            #[allow(deprecated)]
-            ui.allocate_ui_at_rect(bar_rect.shrink2(Vec2::new(4.0, 2.0)), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for q in QUICK_REACTIONS.iter().take(3) {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        let h = crate::anim::hover(ui, resp.id, resp.hovered());
-                        if h > 0.0 {
-                            ui.painter()
-                                .rect_filled(r, 6.0, crate::theme::fade(p.hover, 1.8 * h));
-                        }
-                        crate::extras::paint_emoji(ui, v.images, r.shrink(5.0 - 2.0 * h), q);
-                        if resp.on_hover_text("React").clicked() {
-                            let mine = m.reactions.iter().any(|x| x.me && x.name == *q);
-                            action = Some(MsgAction::React(
-                                channel_id.to_string(),
-                                m.id.clone(),
-                                q.to_string(),
-                                !mine,
-                            ));
-                        }
-                    }
-                    let sep = ui
-                        .allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover())
-                        .0;
-                    ui.painter().line_segment(
-                        [sep.center_top(), sep.center_bottom()],
-                        Stroke::new(1.0, p.border),
-                    );
-                    if crate::icons::button(ui, p, crate::icons::Icon::Reply, 16.0, "Reply")
-                        .clicked()
-                    {
-                        action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
-                    }
-                    if m.author.id == v.me_id {
-                        if crate::icons::button(ui, p, crate::icons::Icon::Pencil, 16.0, "Edit")
-                            .clicked()
-                        {
-                            action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
-                        }
-                        if crate::icons::button_colored(
-                            ui,
-                            p,
-                            crate::icons::Icon::Trash,
-                            16.0,
-                            "Delete",
-                            p.danger.linear_multiply(0.8),
-                            p.danger,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = Some(MsgAction::Delete(channel_id.to_string(), m.id.clone()));
-                        }
-                    }
-                    if crate::icons::button(ui, p, crate::icons::Icon::Copy, 16.0, "Copy text")
-                        .clicked()
-                    {
-                        action = Some(MsgAction::Copy(m.content.clone()));
-                    }
-                });
+        }
+
+        if let Some(rr) = row_resp {
+            rr.context_menu(|ui| {
+                message_menu(ui, v, channel_id, m, mine, &mut action);
             });
+        }
+
+        if hovered_row && !m.pending && !m.failed && !is_editing {
+            ui.data_mut(|d| d.insert_temp(tb_id, (m.id.clone(), bar_rect)));
+            message_toolbar(ui, v, channel_id, m, mine, bar_rect, &mut action);
         }
     }
     ui.set_opacity(base_opacity);
-    ui.add_space(12.0);
+    ui.add_space(18.0);
     action
+}
+
+/// Big "Welcome to #channel" header at the very start of a channel.
+fn channel_welcome(ui: &mut egui::Ui, v: &ListView) {
+    let p = v.pal;
+    ui.add_space(28.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+            match &v.dm_user {
+                Some((id, hash)) => {
+                    let tex = v.images.user(id, hash.as_deref(), 128);
+                    paint_avatar(ui, r, id, v.title, tex.as_ref());
+                }
+                None => {
+                    ui.painter().circle_filled(r.center(), 36.0, p.bg_tertiary);
+                    crate::icons::paint(
+                        ui.painter(),
+                        r.shrink(20.0),
+                        if v.is_dm {
+                            crate::icons::Icon::Users
+                        } else {
+                            crate::icons::Icon::Hash
+                        },
+                        p.text_primary,
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            let heading = if v.is_dm {
+                v.title.to_string()
+            } else {
+                format!("Welcome to #{}!", v.title)
+            };
+            ui.label(
+                RichText::new(heading)
+                    .font(crate::fonts::bold(28.0))
+                    .color(p.text_primary),
+            );
+            let sub = if v.dm_user.is_some() {
+                format!(
+                    "This is the beginning of your direct message history with {}.",
+                    v.title
+                )
+            } else if v.is_dm {
+                format!("Welcome to the beginning of the {} group.", v.title)
+            } else {
+                format!("This is the start of the #{} channel.", v.title)
+            };
+            ui.label(RichText::new(sub).size(15.0).color(p.text_muted));
+        });
+    });
+    ui.add_space(12.0);
+    let r = ui
+        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+        .0;
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left() + 16.0, r.top()),
+            egui::pos2(r.right() - 16.0, r.top()),
+        ],
+        Stroke::new(1.0, p.border),
+    );
+}
+
+/// Grey placeholder rows that shimmer while a channel loads.
+fn skeleton_rows(ui: &mut egui::Ui, p: &Palette) {
+    let t = ui.input(|i| i.time) as f32;
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    let left = ui.max_rect().left();
+    for row in 0..7 {
+        ui.add_space(18.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
+        let pulse = 0.5 + 0.5 * (t * 2.6 - row as f32 * 0.45).sin();
+        let col = crate::theme::lerp(p.bg_secondary, p.bg_tertiary, pulse);
+        ui.painter()
+            .circle_filled(egui::pos2(left + 36.0, r.top() + 20.0), 20.0, col);
+        let widths = [
+            110.0,
+            260.0 + (row * 53 % 180) as f32,
+            150.0 + (row * 37 % 120) as f32,
+        ];
+        for (k, w) in widths.iter().enumerate() {
+            let y = r.top() + 4.0 + k as f32 * 15.0;
+            let h = if k == 0 { 11.0 } else { 9.0 };
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(egui::pos2(left + 72.0, y), Vec2::new(*w, h)),
+                5.0,
+                col,
+            );
+        }
+    }
+}
+
+/// "December 4, 2026" with lines either side.
+fn day_divider(ui: &mut egui::Ui, p: &Palette, day: Option<chrono::NaiveDate>) {
+    ui.add_space(16.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    let today = chrono::Local::now().date_naive();
+    let label = match day {
+        Some(d) if d == today => "Today".to_string(),
+        Some(d) if Some(d) == today.pred_opt() => "Yesterday".to_string(),
+        Some(d) => d.format("%B %-d, %Y").to_string(),
+        None => String::new(),
+    };
+    let g = ui
+        .painter()
+        .layout_no_wrap(label, crate::fonts::bold(11.5), p.text_faint);
+    let cx = r.center().x;
+    let half = g.size().x / 2.0 + 10.0;
+    let y = r.center().y;
+    let st = Stroke::new(1.0, p.border);
+    ui.painter().line_segment(
+        [egui::pos2(r.left() + 16.0, y), egui::pos2(cx - half, y)],
+        st,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(cx + half, y), egui::pos2(r.right() - 16.0, y)],
+        st,
+    );
+    let pill = egui::Rect::from_center_size(egui::pos2(cx, y), g.size() + Vec2::new(14.0, 6.0));
+    ui.painter().rect(pill, 9.0, p.bg_primary, st);
+    ui.painter().galley(
+        egui::pos2(cx - g.size().x / 2.0, y - g.size().y / 2.0),
+        g,
+        p.text_faint,
+    );
+}
+
+/// The inline editor that replaces a message while you edit it.
+fn edit_box(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    channel_id: &str,
+    m: &Message,
+    edit_text: &mut String,
+    action: &mut Option<MsgAction>,
+) {
+    let id = egui::Id::new(("fluxst_edit", &m.id));
+    egui::Frame::none()
+        .fill(p.bg_textarea)
+        .rounding(8.0)
+        .stroke(Stroke::new(
+            1.5,
+            crate::theme::lerp(p.bg_textarea, p.brand, 0.7),
+        ))
+        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            let r = ui.add(
+                egui::TextEdit::multiline(edit_text)
+                    .id(id)
+                    .frame(false)
+                    .desired_rows(1)
+                    .desired_width(f32::INFINITY),
+            );
+            if !r.has_focus() && ui.memory(|mem| mem.focused().is_none()) {
+                r.request_focus();
+            }
+            let (enter, esc) = ui.input_mut(|i| {
+                (
+                    r.has_focus() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if enter {
+                *action = Some(MsgAction::SaveEdit(
+                    channel_id.to_string(),
+                    m.id.clone(),
+                    edit_text.trim_end().to_string(),
+                ));
+            } else if esc {
+                *action = Some(MsgAction::CancelEdit);
+            }
+        });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label(RichText::new("Esc to").size(11.5).color(p.text_faint));
+        if ui
+            .add(
+                egui::Label::new(RichText::new("cancel").size(11.5).color(p.link))
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            *action = Some(MsgAction::CancelEdit);
+        }
+        ui.label(RichText::new("·  Enter to").size(11.5).color(p.text_faint));
+        if ui
+            .add(
+                egui::Label::new(RichText::new("save").size(11.5).color(p.link))
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            *action = Some(MsgAction::SaveEdit(
+                channel_id.to_string(),
+                m.id.clone(),
+                edit_text.trim_end().to_string(),
+            ));
+        }
+    });
+}
+
+/// A non-image attachment: icon, name, size and a download button.
+fn file_card(ui: &mut egui::Ui, p: &Palette, filename: &str, size: u64, url: &str) {
+    let resp = egui::Frame::none()
+        .fill(p.bg_secondary_alt)
+        .stroke(Stroke::new(1.0, p.border))
+        .rounding(10.0)
+        .inner_margin(Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(340.0_f32.min(ui.available_width()));
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::new(26.0, 32.0), Sense::hover());
+                crate::icons::paint(ui.painter(), ir, crate::icons::Icon::File, p.brand_light);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.hyperlink_to(
+                        RichText::new(truncate(filename, 40)).font(crate::fonts::bold(14.0)),
+                        url,
+                    );
+                    let s = human_size(size);
+                    if !s.is_empty() {
+                        ui.label(RichText::new(s).size(11.5).color(p.text_faint));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::icons::button(
+                        ui,
+                        p,
+                        crate::icons::Icon::Link,
+                        16.0,
+                        "Download / open",
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                });
+            });
+        });
+    let _ = resp;
+}
+
+/// A link preview card with a coloured bar on the left.
+fn embed_card(ui: &mut egui::Ui, p: &Palette, images: &Images, e: &crate::model::Embed) {
+    let r = egui::Frame::none()
+        .fill(p.bg_secondary_alt)
+        .rounding(Rounding {
+            nw: 4.0,
+            sw: 4.0,
+            ne: 8.0,
+            se: 8.0,
+        })
+        .inner_margin(Margin {
+            left: 16.0,
+            right: 14.0,
+            top: 10.0,
+            bottom: 12.0,
+        })
+        .show(ui, |ui| {
+            ui.set_max_width(440.0);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            if let Some(u) = &e.url {
+                if let Some(host) = u.split('/').nth(2) {
+                    ui.label(
+                        RichText::new(host.trim_start_matches("www."))
+                            .size(11.5)
+                            .color(p.text_faint),
+                    );
+                }
+            }
+            if let Some(t) = &e.title {
+                match &e.url {
+                    Some(u) => {
+                        ui.hyperlink_to(RichText::new(t).font(crate::fonts::bold(15.0)), u);
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(t)
+                                .font(crate::fonts::bold(15.0))
+                                .color(p.text_primary),
+                        );
+                    }
+                }
+            }
+            if let Some(d) = &e.description {
+                ui.label(
+                    RichText::new(truncate(d, 350))
+                        .size(13.5)
+                        .color(p.text_secondary),
+                );
+            }
+            if let Some(img) = &e.image {
+                let link = e.url.clone().unwrap_or_else(|| img.url.clone());
+                media_block(ui, images, &img.url, &link, img.width, img.height, p);
+            }
+        });
+    let rect = r.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
+        Rounding {
+            nw: 4.0,
+            sw: 4.0,
+            ne: 0.0,
+            se: 0.0,
+        },
+        p.brand,
+    );
+}
+
+/// Right-click menu for a message.
+fn message_menu(
+    ui: &mut egui::Ui,
+    v: &ListView,
+    channel_id: &str,
+    m: &Message,
+    mine: bool,
+    action: &mut Option<MsgAction>,
+) {
+    use crate::icons::{menu_item, Icon};
+    let p = v.pal;
+    ui.set_min_width(210.0);
+    if !m.pending && !m.failed {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for q in QUICK_REACTIONS {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                ui.painter().circle_filled(
+                    r.center(),
+                    15.0,
+                    crate::theme::lerp(p.bg_tertiary, p.bg_header, h),
+                );
+                crate::extras::paint_emoji(ui, v.images, r.shrink(7.0 - 2.0 * h), q);
+                if resp.clicked() {
+                    let had = m.reactions.iter().any(|x| x.me && x.name == q);
+                    *action = Some(MsgAction::React(
+                        channel_id.to_string(),
+                        m.id.clone(),
+                        q.to_string(),
+                        !had,
+                    ));
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if menu_item(ui, p, Icon::Reply, "Reply").clicked() {
+            *action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
+            ui.close_menu();
+        }
+    }
+    if m.failed && menu_item(ui, p, Icon::Send, "Retry").clicked() {
+        *action = Some(MsgAction::Retry(channel_id.to_string(), m.id.clone()));
+        ui.close_menu();
+    }
+    if mine && !m.pending && !m.failed && menu_item(ui, p, Icon::Pencil, "Edit Message").clicked() {
+        *action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
+        ui.close_menu();
+    }
+    if menu_item(ui, p, Icon::Copy, "Copy Text").clicked() {
+        *action = Some(MsgAction::Copy(m.content.clone()));
+        ui.close_menu();
+    }
+    if menu_item(ui, p, Icon::User, "View Profile").clicked() {
+        *action = Some(MsgAction::ShowUser(m.author.id.clone()));
+        ui.close_menu();
+    }
+    if !m.pending && menu_item(ui, p, Icon::Link, "Copy Message ID").clicked() {
+        *action = Some(MsgAction::Copy(m.id.clone()));
+        ui.close_menu();
+    }
+    if mine || m.failed {
+        ui.separator();
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(180.0), 30.0),
+            Sense::click(),
+        );
+        let h = crate::anim::hover(ui, resp.id, resp.hovered());
+        if h > 0.0 {
+            ui.painter().rect_filled(
+                rect,
+                4.0,
+                crate::theme::lerp(p.bg_secondary_alt, p.danger, 0.85 * h),
+            );
+        }
+        let fg = crate::theme::lerp(p.danger, Color32::WHITE, h);
+        crate::icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 16.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            Icon::Trash,
+            fg,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 34.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "Delete Message",
+            FontId::proportional(14.0),
+            fg,
+        );
+        if resp.clicked() {
+            *action = Some(MsgAction::Delete(channel_id.to_string(), m.id.clone()));
+            ui.close_menu();
+        }
+    }
+}
+
+/// The floating hover toolbar. Drawn in its own child area so it never
+/// pushes the messages below it around.
+fn message_toolbar(
+    ui: &mut egui::Ui,
+    v: &ListView,
+    channel_id: &str,
+    m: &Message,
+    mine: bool,
+    bar_rect: egui::Rect,
+    action: &mut Option<MsgAction>,
+) {
+    let p = v.pal;
+    let appear = crate::anim::toggle(ui.ctx(), egui::Id::new(("tb_in", &m.id)), true, 0.12);
+    let bar = bar_rect.translate(Vec2::new(0.0, 4.0 * (1.0 - appear)));
+    ui.painter().rect_filled(
+        bar.translate(Vec2::new(0.0, 3.0)).expand(1.0),
+        9.0,
+        Color32::from_black_alpha(45),
+    );
+    ui.painter()
+        .rect(bar, 8.0, p.bg_secondary_alt, Stroke::new(1.0, p.border));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bar.shrink2(Vec2::new(4.0, 1.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for q in QUICK_REACTIONS.iter().take(3) {
+        let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+        let h = crate::anim::hover(ui, resp.id, resp.hovered());
+        if h > 0.0 {
+            ui.painter().rect_filled(
+                r,
+                6.0,
+                crate::theme::lerp(p.bg_secondary_alt, p.bg_header, h),
+            );
+        }
+        crate::extras::paint_emoji(ui, v.images, r.shrink(6.0 - 2.5 * h), q);
+        if resp.on_hover_text("React").clicked() {
+            let had = m.reactions.iter().any(|x| x.me && x.name == *q);
+            *action = Some(MsgAction::React(
+                channel_id.to_string(),
+                m.id.clone(),
+                q.to_string(),
+                !had,
+            ));
+        }
+    }
+    let sep = ui
+        .allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover())
+        .0;
+    ui.painter().line_segment(
+        [sep.center_top(), sep.center_bottom()],
+        Stroke::new(1.0, p.border),
+    );
+    if crate::icons::button(ui, p, crate::icons::Icon::Reply, 16.0, "Reply").clicked() {
+        *action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
+    }
+    if mine {
+        if crate::icons::button(ui, p, crate::icons::Icon::Pencil, 16.0, "Edit").clicked() {
+            *action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
+        }
+        if crate::icons::button_colored(
+            ui,
+            p,
+            crate::icons::Icon::Trash,
+            16.0,
+            "Delete",
+            p.danger.linear_multiply(0.8),
+            p.danger,
+            true,
+        )
+        .clicked()
+        {
+            *action = Some(MsgAction::Delete(channel_id.to_string(), m.id.clone()));
+        }
+    }
+    if crate::icons::button(ui, p, crate::icons::Icon::Copy, 16.0, "Copy text").clicked() {
+        *action = Some(MsgAction::Copy(m.content.clone()));
+    }
 }
 
 /// A reaction pill: emoji + count, highlighted when it's yours.

@@ -170,6 +170,19 @@ impl App {
             {"emoji": {"name": "🎉"}, "count": 4, "me": true},
             {"emoji": {"name": "🔥"}, "count": 2, "me": false},
         ]);
+        list[7]["embeds"] = json!([{
+            "type": "link",
+            "title": "Fluxer - chat that respects you",
+            "description": "Join the community voice night tonight at 8 PM. Bring friends, bring snacks, bring your best memes.",
+            "url": "https://fluxer.app/events/voice-night"
+        }]);
+        list[0]["timestamp"] = json!((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339());
+        list[1]["timestamp"] = json!((chrono::Utc::now() - chrono::Duration::days(1)
+            + chrono::Duration::minutes(2))
+        .to_rfc3339());
+        list[2]["timestamp"] = json!((chrono::Utc::now() - chrono::Duration::days(1)
+            + chrono::Duration::minutes(3))
+        .to_rfc3339());
         list[1]["reactions"] = json!([{"emoji": {"name": "😮"}, "count": 3, "me": false}]);
         list[3]["content"] = json!("ok who broke the **build** 👀 _again_ ||it was me||");
         list[4]["content"] =
