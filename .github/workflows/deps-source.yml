@@ -18,10 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch
         shell: bash
+        env:
+          CRATES: ${{ github.event.inputs.crates }}
         run: |
           mkdir -p /tmp/probe/src && cd /tmp/probe
           printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n' > Cargo.toml
-          echo "${{ github.event.inputs.crates }}" | tr ';' '\n' >> Cargo.toml
+          printf '%s\n' "$CRATES" | tr ';' '\n' >> Cargo.toml
           echo 'fn main() {}' > src/main.rs
           cargo fetch
           cargo tree --depth 1 > /tmp/tree.txt || true
