@@ -1,0 +1,3 @@
+probe v0.1.0 (/tmp/probe)
+[2m├──[0m livekit v0.10.1
+[2m└──[0m nokhwa v0.10.11
