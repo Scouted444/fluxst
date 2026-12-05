@@ -4,9 +4,14 @@
 mod app;
 mod captcha;
 mod config;
+mod decode;
+mod emoji_data;
+mod extras;
+mod fonts;
 mod images;
 mod model;
 mod net;
+mod rich;
 mod settings;
 mod theme;
 

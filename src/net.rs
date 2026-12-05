@@ -70,8 +70,54 @@ pub enum Cmd {
         key: String,
         url: String,
         px: u32,
+        animate: bool,
+    },
+    /// Send a message with files attached (multipart upload).
+    SendFiles {
+        channel_id: String,
+        content: String,
+        nonce: String,
+        reply_to: Option<String>,
+        files: Vec<std::path::PathBuf>,
+    },
+    GifSearch {
+        query: String,
+    },
+    GifShared {
+        slug: String,
+        query: String,
+    },
+    FetchFriends,
+    /// Open a DM (one person) or create a group chat (several).
+    CreateDm {
+        user_ids: Vec<String>,
+    },
+    CreateGuild {
+        name: String,
+        icon: Option<String>,
+    },
+    JoinInvite {
+        code: String,
+    },
+    CreateInvite {
+        channel_id: String,
+    },
+    CreateChannel {
+        guild_id: String,
+        name: String,
     },
     Logout,
+}
+
+/// One result from the GIF picker.
+#[derive(Clone, Debug)]
+pub struct GifItem {
+    pub share_url: String,
+    pub slug: String,
+    pub preview: String,
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
 }
 
 /// Account changes from the settings screen.
@@ -165,11 +211,25 @@ pub enum Ev {
         token: String,
         remember: bool,
         media: String,
+        static_cdn: String,
+        invite_base: String,
     },
     Image {
         key: String,
-        size: [usize; 2],
-        rgba: Vec<u8>,
+        frames: Vec<crate::images::RawFrame>,
+    },
+    Gifs {
+        query: String,
+        items: Vec<GifItem>,
+    },
+    Friends(Vec<User>),
+    /// A DM/group was created or opened: show it.
+    OpenChannel(Channel),
+    GuildMade {
+        guild_id: String,
+    },
+    InviteMade {
+        code: String,
     },
     ImageFailed {
         key: String,
@@ -278,6 +338,8 @@ struct Endpoints {
     api: String,
     gateway: String,
     media: String,
+    static_cdn: String,
+    invite: String,
 }
 
 #[derive(Debug)]
@@ -444,10 +506,18 @@ async fn discover(http: &Client, instance: &str) -> Result<Endpoints, String> {
                 .unwrap_or("")
                 .trim_end_matches('/')
                 .to_string();
+            let field = |k: &str| {
+                e[k].as_str()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_string()
+            };
             return Ok(Endpoints {
                 api,
                 gateway: gw.to_string(),
                 media,
+                static_cdn: field("static_cdn"),
+                invite: field("invite"),
             });
         }
     }
@@ -516,7 +586,14 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
                     let api = Api { http: http.clone(), base: ep.api.clone(), token: token.clone(), sudo: Arc::default() };
                     match api.call(Method::GET, "/users/@me", None).await {
                         Ok(me) => {
-                            out.send(Ev::LoggedIn { instance, token: token.clone(), remember, media: ep.media.clone() });
+                            out.send(Ev::LoggedIn {
+                                instance,
+                                token: token.clone(),
+                                remember,
+                                media: ep.media.clone(),
+                                static_cdn: ep.static_cdn.clone(),
+                                invite_base: ep.invite.clone(),
+                            });
                             out.send(Ev::Account(parse_account(&me)));
                             let stop = start_gateway(&ep.gateway, &token, &out);
                             if let Some(old) = session.replace(Session { api, gateway_url: ep.gateway.clone(), stop }) {
@@ -629,15 +706,19 @@ fn handle_cmd(
                 }
             });
         }
-        Cmd::FetchImage { key, url, px } => {
-            tokio::spawn(fetch_image(
-                http.clone(),
-                img_sem.clone(),
+        Cmd::FetchImage {
+            key,
+            url,
+            px,
+            animate,
+        } => {
+            let w = crate::images::Wanted {
                 key,
                 url,
                 px,
-                out.clone(),
-            ));
+                animate,
+            };
+            tokio::spawn(fetch_image(http.clone(), img_sem.clone(), w, out.clone()));
         }
         Cmd::Logout => {
             if let Some(s) = session.take() {
@@ -791,6 +872,165 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 Err(e) => out.send(Ev::Toast(format!("Couldn't change status: {}", e.message))),
             }
         }
+        Cmd::SendFiles {
+            channel_id,
+            content,
+            nonce,
+            reply_to,
+            files,
+        } => {
+            let result = send_files(&api, &channel_id, &content, &nonce, reply_to, &files).await;
+            match result {
+                Ok(v) => match parse_message(&v) {
+                    Some(mut m) => {
+                        m.nonce = Some(nonce);
+                        out.send(Ev::MessageNew(m));
+                    }
+                    None => out.send(Ev::SendOk { channel_id, nonce }),
+                },
+                Err(error) => out.send(Ev::SendFailed {
+                    channel_id,
+                    nonce,
+                    error,
+                }),
+            }
+        }
+        Cmd::GifSearch { query } => {
+            let path = if query.trim().is_empty() {
+                "/gifs/trending?locale=en-US".to_string()
+            } else {
+                format!("/gifs/search?q={}&locale=en-US", url_encode(query.trim()))
+            };
+            match api.call(Method::GET, &path, None).await {
+                Ok(v) => {
+                    let list = v
+                        .as_array()
+                        .or_else(|| v.get("gifs").and_then(Value::as_array))
+                        .cloned()
+                        .unwrap_or_default();
+                    let items = list.iter().filter_map(parse_gif).collect();
+                    out.send(Ev::Gifs { query, items });
+                }
+                Err(e) => out.send(Ev::Toast(format!("GIF search failed: {}", e.message))),
+            }
+        }
+        Cmd::GifShared { slug, query } => {
+            let body = json!({ "id": slug, "q": query, "locale": "en-US" });
+            let _ = api
+                .call(Method::POST, "/gifs/register-share", Some(body))
+                .await;
+        }
+        Cmd::FetchFriends => match api
+            .call(Method::GET, "/users/@me/relationships", None)
+            .await
+        {
+            Ok(v) => {
+                let friends = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|r| r.get("type").and_then(Value::as_i64) == Some(1))
+                            .filter_map(|r| r.get("user").map(parse_user))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.send(Ev::Friends(friends));
+            }
+            Err(e) => out.send(Ev::Toast(format!("Couldn't load friends: {}", e.message))),
+        },
+        Cmd::CreateDm { user_ids } => {
+            let body = if user_ids.len() == 1 {
+                json!({ "recipient_id": user_ids[0] })
+            } else {
+                json!({ "recipients": user_ids })
+            };
+            match api
+                .call(Method::POST, "/users/@me/channels", Some(body))
+                .await
+            {
+                Ok(v) => match parse_channel(&v, None) {
+                    Some(c) => out.send(Ev::OpenChannel(c)),
+                    None => out.send(Ev::Toast("Unexpected reply when creating the chat".into())),
+                },
+                Err(e) => out.send(Ev::Toast(format!(
+                    "Couldn't create the chat: {}",
+                    e.message
+                ))),
+            }
+        }
+        Cmd::CreateGuild { name, icon } => {
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name));
+            if let Some(icon) = icon {
+                body.insert("icon".into(), Value::String(icon));
+            }
+            match api
+                .call(Method::POST, "/guilds", Some(Value::Object(body)))
+                .await
+            {
+                Ok(v) => {
+                    if let Some((guild, users)) = parse_guild(&v) {
+                        let guild_id = guild.id.clone();
+                        out.send(Ev::GuildUpsert { guild, users });
+                        out.send(Ev::GuildMade { guild_id });
+                    }
+                }
+                Err(e) => out.send(Ev::Toast(format!(
+                    "Couldn't create the server: {}",
+                    e.message
+                ))),
+            }
+        }
+        Cmd::JoinInvite { code } => {
+            let path = format!("/invites/{}", url_encode(&code));
+            match api.call(Method::POST, &path, Some(json!({}))).await {
+                Ok(v) => {
+                    let guild_id = v
+                        .get("guild")
+                        .and_then(|g| s(g, "id"))
+                        .or_else(|| s(&v, "guild_id"));
+                    match guild_id {
+                        Some(guild_id) => out.send(Ev::GuildMade { guild_id }),
+                        None => {
+                            if let Some(c) = v.get("channel").and_then(|c| parse_channel(c, None)) {
+                                out.send(Ev::OpenChannel(c));
+                            }
+                        }
+                    }
+                }
+                Err(e) => out.send(Ev::Toast(format!("Couldn't join: {}", e.message))),
+            }
+        }
+        Cmd::CreateInvite { channel_id } => {
+            let path = format!("/channels/{channel_id}/invites");
+            match api.call(Method::POST, &path, Some(json!({}))).await {
+                Ok(v) => match s(&v, "code") {
+                    Some(code) => out.send(Ev::InviteMade { code }),
+                    None => out.send(Ev::Toast(
+                        "Unexpected reply when creating the invite".into(),
+                    )),
+                },
+                Err(e) => out.send(Ev::Toast(format!(
+                    "Couldn't create an invite: {}",
+                    e.message
+                ))),
+            }
+        }
+        Cmd::CreateChannel { guild_id, name } => {
+            let path = format!("/guilds/{guild_id}/channels");
+            let body = json!({ "name": name, "type": 0 });
+            match api.call(Method::POST, &path, Some(body)).await {
+                Ok(v) => {
+                    if let Some(c) = parse_channel(&v, Some(&guild_id)) {
+                        out.send(Ev::ChannelUpsert(c));
+                    }
+                }
+                Err(e) => out.send(Ev::Toast(format!(
+                    "Couldn't create the channel: {}",
+                    e.message
+                ))),
+            }
+        }
         _ => {}
     }
 }
@@ -800,32 +1040,169 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
 async fn fetch_image(
     http: Client,
     sem: Arc<tokio::sync::Semaphore>,
-    key: String,
-    url: String,
-    px: u32,
+    w: crate::images::Wanted,
     out: Out,
 ) {
     let _permit = sem.acquire_owned().await.ok();
-    let bytes = match http.get(&url).send().await {
-        Ok(r) if r.status().is_success() => r.bytes().await.ok(),
+    // Skip anything huge rather than spend memory decoding it.
+    const MAX_DOWNLOAD: usize = 12 * 1024 * 1024;
+    let bytes = match http.get(&w.url).send().await {
+        Ok(r) if r.status().is_success() => {
+            let too_big = r
+                .content_length()
+                .map(|n| n as usize > MAX_DOWNLOAD)
+                .unwrap_or(false);
+            if too_big {
+                None
+            } else {
+                r.bytes().await.ok().filter(|b| b.len() <= MAX_DOWNLOAD)
+            }
+        }
         _ => None,
     };
+    let key = w.key.clone();
     let Some(bytes) = bytes else {
         return out.send(Ev::ImageFailed { key });
     };
-    let decoded = tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        let img = img.thumbnail(px, px).to_rgba8();
-        let size = [img.width() as usize, img.height() as usize];
-        Some((size, img.into_raw()))
-    })
-    .await
-    .ok()
-    .flatten();
+    let decoded =
+        tokio::task::spawn_blocking(move || crate::decode::decode(&bytes, &w.url, w.px, w.animate))
+            .await
+            .ok()
+            .flatten();
     match decoded {
-        Some((size, rgba)) => out.send(Ev::Image { key, size, rgba }),
+        Some(frames) => out.send(Ev::Image { key, frames }),
         None => out.send(Ev::ImageFailed { key }),
     }
+}
+
+// ---------------------------------------------------------------- uploads & GIFs
+
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+fn mime_for(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "txt" | "log" | "md" => "text/plain",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn send_files(
+    api: &Api,
+    channel_id: &str,
+    content: &str,
+    nonce: &str,
+    reply_to: Option<String>,
+    files: &[std::path::PathBuf],
+) -> Result<Value, String> {
+    use reqwest::multipart::{Form, Part};
+    let mut attachments = Vec::new();
+    let mut form = Form::new();
+    for (i, path) in files.iter().enumerate() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let size = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| format!("Can't read {name}: {e}"))?
+            .len();
+        if size > MAX_UPLOAD_BYTES {
+            return Err(format!("{name} is over 25 MB"));
+        }
+        let data = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("Can't read {name}: {e}"))?;
+        let mime = mime_for(&name);
+        let part = Part::bytes(data)
+            .file_name(name.clone())
+            .mime_str(mime)
+            .map_err(|e| e.to_string())?;
+        form = form.part(format!("files[{i}]"), part);
+        attachments.push(json!({ "id": i, "filename": name, "content_type": mime }));
+    }
+    let mut payload = Map::new();
+    if !content.is_empty() {
+        payload.insert("content".into(), Value::String(content.to_string()));
+    }
+    payload.insert("nonce".into(), Value::String(nonce.to_string()));
+    payload.insert("attachments".into(), Value::Array(attachments));
+    if let Some(mid) = reply_to {
+        payload.insert(
+            "message_reference".into(),
+            json!({ "message_id": mid, "channel_id": channel_id }),
+        );
+    }
+    form = form.text("payload_json", Value::Object(payload).to_string());
+
+    let resp = api
+        .http
+        .post(format!("{}/v1/channels/{channel_id}/messages", api.base))
+        .header("Authorization", api.token.as_str())
+        .timeout(Duration::from_secs(300))
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| format!("Upload failed: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(error_text(&v, status))
+    }
+}
+
+/// Pick a small animated preview (GIF/WebP, not video) for the picker grid.
+fn parse_gif(v: &Value) -> Option<GifItem> {
+    let share_url = s(v, "url")?;
+    let mut preview = s(v, "proxy_src").or_else(|| s(v, "src"))?;
+    let mut width = v.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let mut height = v.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if let Some(media) = v.get("media").and_then(Value::as_object) {
+        let mut best: Option<(u32, String, u32, u32)> = None;
+        for (_, f) in media {
+            let url = s(f, "proxy_src")
+                .or_else(|| s(f, "src"))
+                .unwrap_or_default();
+            let path = url.split('?').next().unwrap_or("").to_lowercase();
+            if !(path.ends_with(".gif") || path.ends_with(".webp")) {
+                continue;
+            }
+            let w = f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            // smallest format that's still at least 120px wide
+            let score = if w >= 120 { w } else { 10_000 + (120 - w) };
+            if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                best = Some((score, url, w, h));
+            }
+        }
+        if let Some((_, url, w, h)) = best {
+            preview = url;
+            width = w;
+            height = h;
+        }
+    }
+    Some(GifItem {
+        share_url,
+        slug: s(v, "slug").or_else(|| s(v, "id")).unwrap_or_default(),
+        preview,
+        width,
+        height,
+        title: s(v, "title").unwrap_or_default(),
+    })
 }
 
 // ---------------------------------------------------------------- account

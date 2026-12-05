@@ -1333,8 +1333,22 @@ impl App {
             ui,
             &p,
             &mut self.cfg.prefs.show_pictures,
-            "Load profile pictures and server icons",
-            "Turn off to show coloured initials instead and save a little memory and data.",
+            "Load images",
+            "Profile pictures, server icons, emojis, image attachments and GIFs. Turn off to save memory and data.",
+        );
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.play_gifs,
+            "Play GIFs",
+            "When off, GIFs show their first frame only (uses much less memory).",
+        );
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.extra_fonts,
+            "Fonts for other languages",
+            "Loads your system's Chinese, Japanese, Korean, Thai, Hindi, Arabic and symbol fonts the first time that text appears.",
         );
         changed |= toggle_row(
             ui,
@@ -1391,6 +1405,14 @@ impl App {
                         .color(p.text_primary),
                 );
                 ui.label(RichText::new("Memory Fluxst is using right now").color(p.text_muted));
+                ui.label(
+                    RichText::new(format!(
+                        "Images and GIFs: {:.0} MB (capped at 64 MB)",
+                        self.images.bytes_used() as f64 / 1_048_576.0
+                    ))
+                    .small()
+                    .color(p.text_faint),
+                );
             });
             ui.add_space(16.0);
         }

@@ -1,4 +1,6 @@
 use crate::config::{Config, Prefs};
+use crate::extras::{Extras, Suggest};
+use crate::fonts::Fonts;
 use crate::images::Images;
 use crate::model::*;
 use crate::net::{self, AccountAction, Cmd, EmailStep, Ev};
@@ -63,16 +65,16 @@ pub struct App {
     // session
     pub(crate) me: Option<User>,
     pub(crate) status: String,
-    users: HashMap<String, User>,
-    guilds: Vec<Guild>,
+    pub(crate) users: HashMap<String, User>,
+    pub(crate) guilds: Vec<Guild>,
     dms: Vec<Channel>,
-    selected_guild: Option<String>,
-    selected_channel: Option<String>,
+    pub(crate) selected_guild: Option<String>,
+    pub(crate) selected_channel: Option<String>,
     messages: HashMap<String, ChannelMessages>,
     lru: VecDeque<String>,
     unread: HashSet<String>,
     typing: HashMap<String, Vec<(String, String, Instant)>>,
-    composer: String,
+    pub(crate) composer: String,
     reply_to: Option<(String, String)>,
     editing: Option<(String, String)>,
     edit_text: String,
@@ -82,6 +84,9 @@ pub struct App {
     pub(crate) ram: Option<usize>,
     pub(crate) images: Images,
     mention_sel: usize,
+    pub(crate) ex: Extras,
+    pub(crate) fonts: Fonts,
+    pub(crate) invite_base: String,
     ram_checked: Option<Instant>,
     toast: Option<(String, Instant)>,
 
@@ -144,6 +149,9 @@ impl App {
             st: SettingsState::default(),
             images: Images::default(),
             mention_sel: 0,
+            ex: Extras::default(),
+            fonts: Fonts::default(),
+            invite_base: String::new(),
             cfg,
         };
         app.apply_prefs(&cc.egui_ctx);
@@ -229,6 +237,66 @@ impl App {
             }
         }
         out
+    }
+
+    /// Move the message box's text cursor to the end (after inserting text).
+    pub(crate) fn put_cursor_at_end(&self, ctx: &egui::Context) {
+        let id = egui::Id::new("fluxst_message_input");
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+            let end = egui::text::CCursor::new(self.composer.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ctx, id);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// Custom emojis of the server being viewed.
+    pub(crate) fn current_guild_emojis(&self) -> Vec<crate::model::CustomEmoji> {
+        self.selected_guild
+            .as_ref()
+            .and_then(|gid| self.guilds.iter().find(|g| &g.id == gid))
+            .and_then(|g| g.emojis.clone())
+            .unwrap_or_default()
+    }
+
+    /// Custom emojis from every server you're in (for :name: on send).
+    fn all_custom_emojis(&self) -> Vec<crate::model::CustomEmoji> {
+        let mut out = self.current_guild_emojis();
+        for g in &self.guilds {
+            if let Some(e) = &g.emojis {
+                out.extend(e.iter().cloned());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn channel_in_selected_guild(&self, channel_id: &str) -> bool {
+        self.find_channel(channel_id)
+            .map(|c| c.guild_id.is_some() && c.guild_id == self.selected_guild)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn first_text_channel_of_selected(&self) -> Option<String> {
+        let gid = self.selected_guild.as_ref()?;
+        let g = self.guilds.iter().find(|g| &g.id == gid)?;
+        let chans = g.channels.as_ref()?;
+        let mut text: Vec<&Channel> = chans
+            .iter()
+            .filter(|c| c.is_text() && c.kind != CH_CATEGORY)
+            .collect();
+        text.sort_by_key(|c| (c.position, c.id.len(), c.id.clone()));
+        text.first().map(|c| c.id.clone())
+    }
+
+    /// Send a message with the given text right away (used for GIFs).
+    pub(crate) fn send_text(&mut self, text: String) {
+        let saved = std::mem::replace(&mut self.composer, text);
+        let files = std::mem::take(&mut self.ex.attachments);
+        self.send_message();
+        self.composer = saved;
+        self.ex.attachments = files;
     }
 
     fn find_channel(&self, id: &str) -> Option<&Channel> {
@@ -325,8 +393,12 @@ impl App {
                     token,
                     remember,
                     media,
+                    static_cdn,
+                    invite_base,
                 } => {
                     self.images.media = media;
+                    self.images.static_cdn = static_cdn;
+                    self.invite_base = invite_base;
                     self.busy = Some("Loading your servers…".into());
                     self.login_error = None;
                     self.password.clear();
@@ -337,7 +409,42 @@ impl App {
                     self.cfg.save();
                     self.screen = Screen::Main;
                 }
-                Ev::Image { key, size, rgba } => self.images.loaded(ctx, key, size, rgba),
+                Ev::Image { key, frames } => self.images.loaded(ctx, key, frames),
+                Ev::Gifs { query, items } => {
+                    if query == self.ex.gif_last_query {
+                        self.ex.gif_items = items;
+                        self.ex.gif_loading = false;
+                    }
+                }
+                Ev::Friends(list) => {
+                    for u in &list {
+                        self.remember_user(u);
+                    }
+                    self.ex.friends = Some(list);
+                }
+                Ev::OpenChannel(c) => {
+                    let id = c.id.clone();
+                    self.upsert_channel(c);
+                    self.ex.new_group = None;
+                    self.selected_guild = None;
+                    self.open_channel(id);
+                }
+                Ev::GuildMade { guild_id } => {
+                    self.ex.add_server = None;
+                    self.selected_guild = Some(guild_id);
+                    if let Some(ch) = self.first_text_channel_of_selected() {
+                        self.open_channel(ch);
+                    }
+                }
+                Ev::InviteMade { code } => {
+                    self.ex.invite_busy = false;
+                    let base = if self.invite_base.is_empty() {
+                        "https://fluxer.gg".to_string()
+                    } else {
+                        self.invite_base.clone()
+                    };
+                    self.ex.invite_link = Some(format!("{base}/{code}"));
+                }
                 Ev::ImageFailed { key } => self.images.failed(key),
                 Ev::TokenRotated(token) => {
                     if self.cfg.token.is_some() {
@@ -418,6 +525,8 @@ impl App {
                     reached_start,
                 } => {
                     for m in &messages {
+                        self.fonts.need(&m.content);
+                        self.fonts.need(m.author_name());
                         self.remember_user(&m.author);
                     }
                     let max = self.cfg.prefs.max_messages.max(50);
@@ -514,7 +623,19 @@ impl App {
                     list.retain(|(id, _, _)| id != &user_id);
                     list.push((user_id, name, Instant::now()));
                 }
-                Ev::Toast(t) => self.toast = Some((t, Instant::now())),
+                Ev::Toast(t) => {
+                    // an error may belong to an open dialog: let the user try again
+                    if let Some(st) = self.ex.add_server.as_mut() {
+                        st.busy = false;
+                        st.error = Some(t.clone());
+                    }
+                    if let Some(st) = self.ex.new_group.as_mut() {
+                        st.busy = false;
+                    }
+                    self.ex.invite_busy = false;
+                    self.ex.gif_loading = false;
+                    self.toast = Some((t, Instant::now()));
+                }
 
                 // ---- settings / account
                 Ev::Account(info) => {
@@ -612,6 +733,9 @@ impl App {
             if g.icon.is_some() {
                 existing.icon = g.icon;
             }
+            if g.emojis.is_some() {
+                existing.emojis = g.emojis;
+            }
             if g.channels.is_some() {
                 existing.channels = g.channels;
             }
@@ -644,6 +768,8 @@ impl App {
 
     fn add_message(&mut self, m: Message) {
         self.remember_user(&m.author);
+        self.fonts.need(&m.content);
+        self.fonts.need(m.author_name());
         let channel_id = m.channel_id.clone();
         if let Some(c) = self.find_channel_mut(&channel_id) {
             c.last_message_id = Some(m.id.clone());
@@ -744,10 +870,12 @@ impl App {
 
     fn send_message(&mut self) {
         let text = encode_mentions(self.composer.trim(), &self.users);
+        let text = crate::extras::encode_emojis(&text, &self.all_custom_emojis());
         let Some(channel_id) = self.selected_channel.clone() else {
             return;
         };
-        if text.is_empty() {
+        let files = std::mem::take(&mut self.ex.attachments);
+        if text.is_empty() && files.is_empty() {
             self.composer.clear();
             return;
         }
@@ -762,6 +890,22 @@ impl App {
             timestamp: chrono::Utc::now().to_rfc3339(),
             nonce: Some(nonce.clone()),
             pending: true,
+            attachments: files
+                .iter()
+                .map(|f| Attachment {
+                    filename: f
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string(),
+                    url: String::new(),
+                    proxy_url: None,
+                    size: std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
+                    content_type: String::new(),
+                    width: 0,
+                    height: 0,
+                })
+                .collect(),
             ..Default::default()
         };
         if let Some(entry) = self.messages.get_mut(&channel_id) {
@@ -769,12 +913,22 @@ impl App {
         }
         self.composer.clear();
         self.last_typing_sent = None;
-        self.send(Cmd::Send {
-            channel_id,
-            content: text,
-            nonce,
-            reply_to,
-        });
+        if files.is_empty() {
+            self.send(Cmd::Send {
+                channel_id,
+                content: text,
+                nonce,
+                reply_to,
+            });
+        } else {
+            self.send(Cmd::SendFiles {
+                channel_id,
+                content: text,
+                nonce,
+                reply_to,
+                files,
+            });
+        }
     }
 
     // ------------------------------------------------------------ login UI
@@ -952,6 +1106,23 @@ impl App {
 
     fn main_ui(&mut self, ctx: &egui::Context) {
         let p = self.pal;
+        // files dropped onto the window get attached to the next message
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() && self.selected_channel.is_some() {
+            self.ex.attachments.extend(dropped);
+        }
+        self.gif_picker(ctx);
+        self.emoji_picker(ctx);
+        self.add_server_dialog(ctx);
+        self.new_group_dialog(ctx);
+        self.invite_dialog(ctx);
+        self.new_channel_dialog(ctx);
         if self.cfg.prefs.show_status_bar {
             egui::TopBottomPanel::bottom("status")
                 .frame(
@@ -1219,6 +1390,10 @@ impl App {
                             if let Some(id) = clicked {
                                 self.selected_guild = Some(id);
                             }
+                            if crate::extras::rail_plus(ui, &p) {
+                                self.ex.add_server = Some(Default::default());
+                            }
+                            ui.add_space(10.0);
                         });
                     });
             });
@@ -1248,12 +1423,20 @@ impl App {
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(header)
-                                .strong()
-                                .size(15.0)
-                                .color(p.text_primary),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(header)
+                                    .strong()
+                                    .size(15.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.sidebar_header_actions(ui);
+                                },
+                            );
+                        });
                     });
                 let (r, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -1476,6 +1659,7 @@ impl App {
                 bottom: 10.0,
             }))
             .show(ctx, |ui| {
+                self.attachments_bar(ui);
                 if let Some((_, name)) = self.reply_to.clone() {
                     egui::Frame::none()
                         .fill(p.bg_secondary_alt)
@@ -1512,10 +1696,16 @@ impl App {
 
                 let composer_id = egui::Id::new("fluxst_message_input");
 
-                // ---- @mention picker
-                let candidates = match mention_query(&self.composer) {
-                    Some(q) => self.mention_candidates(channel_id, &q),
-                    None => Vec::new(),
+                // ---- @mention / :emoji: suggestions
+                let candidates: Vec<Suggest> = if let Some(q) = mention_query(&self.composer) {
+                    self.mention_candidates(channel_id, &q)
+                        .into_iter()
+                        .map(Suggest::User)
+                        .collect()
+                } else if let Some(q) = crate::extras::emoji_query(&self.composer) {
+                    crate::extras::emoji_suggestions(&q, &self.current_guild_emojis())
+                } else {
+                    Vec::new()
                 };
                 if candidates.is_empty() {
                     self.mention_sel = 0;
@@ -1541,6 +1731,11 @@ impl App {
                     });
                 }
                 if !candidates.is_empty() {
+                    let heading = if matches!(candidates[0], Suggest::User(_)) {
+                        "MEMBERS"
+                    } else {
+                        "EMOJI"
+                    };
                     egui::Frame::none()
                         .fill(p.bg_secondary_alt)
                         .stroke(Stroke::new(1.0, p.border))
@@ -1548,13 +1743,8 @@ impl App {
                         .inner_margin(Margin::same(6.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("MEMBERS")
-                                    .small()
-                                    .strong()
-                                    .color(p.text_faint),
-                            );
-                            for (idx, u) in candidates.iter().enumerate() {
+                            ui.label(RichText::new(heading).small().strong().color(p.text_faint));
+                            for (idx, c) in candidates.iter().enumerate() {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 30.0),
                                     Sense::click(),
@@ -1562,23 +1752,44 @@ impl App {
                                 if idx == self.mention_sel || resp.hovered() {
                                     ui.painter().rect_filled(rect, 4.0, p.selected);
                                 }
-                                let av = egui::Rect::from_center_size(
+                                let icon = egui::Rect::from_center_size(
                                     egui::pos2(rect.left() + 16.0, rect.center().y),
                                     Vec2::splat(22.0),
                                 );
-                                let tex = self.images.user(&u.id, u.avatar.as_deref(), 64);
-                                paint_avatar(ui, av, &u.id, u.name(), tex.as_ref());
+                                let (title, right) = match c {
+                                    Suggest::User(u) => {
+                                        let tex = self.images.user(&u.id, u.avatar.as_deref(), 64);
+                                        paint_avatar(ui, icon, &u.id, u.name(), tex.as_ref());
+                                        (u.name().to_string(), format!("@{}", u.username))
+                                    }
+                                    Suggest::Emoji(glyph, code) => {
+                                        crate::extras::paint_emoji(ui, &self.images, icon, glyph);
+                                        (format!(":{code}:"), String::new())
+                                    }
+                                    Suggest::Custom(e) => {
+                                        match self.images.custom_emoji(&e.id, e.animated) {
+                                            Some(tex) => {
+                                                egui::Image::new((tex.id(), icon.size()))
+                                                    .paint_at(ui, icon);
+                                            }
+                                            None => {
+                                                ui.painter().rect_filled(icon, 4.0, p.bg_tertiary);
+                                            }
+                                        }
+                                        (format!(":{}:", e.name), "this server".to_string())
+                                    }
+                                };
                                 ui.painter().text(
                                     egui::pos2(rect.left() + 34.0, rect.center().y),
                                     Align2::LEFT_CENTER,
-                                    u.name(),
+                                    title,
                                     FontId::proportional(14.0),
                                     p.text_primary,
                                 );
                                 ui.painter().text(
                                     egui::pos2(rect.right() - 8.0, rect.center().y),
                                     Align2::RIGHT_CENTER,
-                                    format!("@{}", u.username),
+                                    right,
                                     FontId::proportional(12.0),
                                     p.text_muted,
                                 );
@@ -1590,7 +1801,12 @@ impl App {
                     ui.add_space(4.0);
                 }
                 if let Some(idx) = pick {
-                    if let Some(u) = candidates.get(idx) {
+                    if let Some(c) = candidates.get(idx) {
+                        let insert = match c {
+                            Suggest::User(u) => format!("@{} ", u.username),
+                            Suggest::Emoji(glyph, _) => format!("{glyph} "),
+                            Suggest::Custom(e) => format!(":{}: ", e.name),
+                        };
                         let keep = self
                             .composer
                             .rfind(char::is_whitespace)
@@ -1603,19 +1819,9 @@ impl App {
                             })
                             .unwrap_or(0);
                         self.composer.truncate(keep);
-                        self.composer.push_str(&format!("@{} ", u.username));
+                        self.composer.push_str(&insert);
                         self.mention_sel = 0;
-                        // put the text cursor after the inserted name
-                        if let Some(mut state) =
-                            egui::text_edit::TextEditState::load(ui.ctx(), composer_id)
-                        {
-                            let end = egui::text::CCursor::new(self.composer.chars().count());
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                            state.store(ui.ctx(), composer_id);
-                        }
-                        ui.memory_mut(|m| m.request_focus(composer_id));
+                        self.put_cursor_at_end(ui.ctx());
                     }
                 }
 
@@ -1633,9 +1839,27 @@ impl App {
                     .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            // send button on the right, text box fills the rest
+                            // attach button on the left
+                            let attach = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("＋").size(18.0).color(p.text_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Attach files (or drag them onto the window)");
+                            if attach.clicked() {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .set_title("Attach files")
+                                    .pick_files()
+                                {
+                                    self.ex.attachments.extend(paths);
+                                }
+                            }
+                            // send, emoji and GIF buttons on the right, text box fills the rest
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
-                                let has_text = !self.composer.trim().is_empty();
+                                let has_text = !self.composer.trim().is_empty()
+                                    || !self.ex.attachments.is_empty();
                                 let color = if has_text { p.brand } else { p.text_faint };
                                 let b = ui
                                     .add_enabled(
@@ -1647,6 +1871,36 @@ impl App {
                                     )
                                     .on_hover_text("Send");
                                 clicked_send = b.clicked();
+                                let emoji_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("☺").size(18.0).color(p.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Emoji");
+                                if emoji_btn.clicked() {
+                                    self.ex.emoji_open = !self.ex.emoji_open;
+                                    self.ex.gif_open = false;
+                                }
+                                let gif_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("GIF")
+                                                .small()
+                                                .strong()
+                                                .color(p.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Send a GIF");
+                                if gif_btn.clicked() {
+                                    self.ex.gif_open = !self.ex.gif_open;
+                                    self.ex.emoji_open = false;
+                                    if self.ex.gif_open && self.ex.gif_items.is_empty() {
+                                        self.ex.gif_search_now(&self.cmd);
+                                    }
+                                }
                                 ui.add(
                                     egui::TextEdit::multiline(&mut self.composer)
                                         .id(composer_id)
@@ -1739,14 +1993,29 @@ impl eframe::App for App {
         }
 
         self.images.enabled = self.cfg.prefs.show_pictures;
+        self.images.animate = self.cfg.prefs.play_gifs;
+        self.images.time = ctx.input(|i| i.time);
+        self.images.animating.set(false);
+        self.fonts.enabled = self.cfg.prefs.extra_fonts;
+        self.fonts.need(&self.composer);
+        self.fonts.apply(ctx);
         match self.screen {
             Screen::Main if self.settings_open => self.settings_ui(ctx),
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
         }
-        // Download any profile pictures that were needed this frame.
-        for (key, url, px) in self.images.take_wanted() {
-            self.send(Cmd::FetchImage { key, url, px });
+        // Keep GIFs moving while one is on screen.
+        if self.images.animating.get() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        // Download any images that were needed this frame.
+        for w in self.images.take_wanted() {
+            self.send(Cmd::FetchImage {
+                key: w.key,
+                url: w.url,
+                px: w.px,
+                animate: w.animate,
+            });
         }
 
         let now = Instant::now();
@@ -2028,9 +2297,6 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// Turn `<@id>`, `<#id>` and `<:emoji:id>` into readable text.
-/// Private-use characters that bracket a mention inside resolved text.
-const MENTION_START: char = '\u{E000}';
-const MENTION_END: char = '\u{E001}';
 
 /// Does this message mention the given user (directly, or via @everyone / @here)?
 fn mentions_user(content: &str, user_id: &str) -> bool {
@@ -2077,126 +2343,6 @@ fn encode_mentions(text: &str, users: &HashMap<String, User>) -> String {
         out.push_str(piece);
     }
     out
-}
-
-fn resolve_mentions(
-    text: &str,
-    users: &HashMap<String, User>,
-    channel_name: &dyn Fn(&str) -> Option<String>,
-) -> String {
-    if !text.contains('<') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        let Some(end) = after.find('>') else {
-            out.push_str(after);
-            return out;
-        };
-        let inner = &after[1..end];
-        let replaced =
-            if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
-                if id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty() {
-                    Some(format!(
-                        "{MENTION_START}@{}{MENTION_END}",
-                        users
-                            .get(id)
-                            .map(|u| u.name().to_string())
-                            .unwrap_or_else(|| "unknown-user".into())
-                    ))
-                } else {
-                    None
-                }
-            } else if let Some(id) = inner.strip_prefix('#') {
-                channel_name(id).map(|n| format!("{MENTION_START}#{n}{MENTION_END}"))
-            } else if inner.starts_with(':') || inner.starts_with("a:") {
-                inner.split(':').nth(1).map(|n| format!(":{n}:"))
-            } else {
-                None
-            };
-        match replaced {
-            Some(r) => out.push_str(&r),
-            None => out.push_str(&after[..=end]),
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn render_content(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    for (i, part) in text.split("```").enumerate() {
-        if i % 2 == 1 {
-            let code = match part.split_once('\n') {
-                Some((first, rest)) if !first.trim().contains(' ') => rest,
-                _ => part,
-            };
-            egui::Frame::none()
-                .fill(p.code_bg)
-                .stroke(Stroke::new(1.0, p.border))
-                .inner_margin(8.0)
-                .rounding(6.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(code.trim_end())
-                            .monospace()
-                            .color(p.text_chat),
-                    );
-                });
-        } else {
-            let part = part.trim_matches('\n');
-            if !part.is_empty() {
-                render_text(ui, p, part);
-            }
-        }
-    }
-}
-
-fn render_text(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    let has_links = text.contains("http://") || text.contains("https://");
-    let has_mentions =
-        text.contains(MENTION_START) || text.contains("@everyone") || text.contains("@here");
-    if !has_links && !has_mentions {
-        ui.label(RichText::new(text).color(p.text_chat));
-        return;
-    }
-    let text = text
-        .replace(
-            "@everyone",
-            &format!("{MENTION_START}@everyone{MENTION_END}"),
-        )
-        .replace("@here", &format!("{MENTION_START}@here{MENTION_END}"));
-    for line in text.lines() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            // alternate: plain, mention, plain, mention...
-            let mut in_mention = false;
-            for chunk in line.split(|c| c == MENTION_START || c == MENTION_END) {
-                if in_mention {
-                    ui.label(
-                        RichText::new(chunk)
-                            .color(p.brand_light)
-                            .background_color(p.brand.linear_multiply(0.3)),
-                    );
-                } else {
-                    for (i, word) in chunk.split(' ').enumerate() {
-                        if i > 0 {
-                            ui.label(" ");
-                        }
-                        if word.starts_with("http://") || word.starts_with("https://") {
-                            ui.hyperlink(word);
-                        } else if !word.is_empty() {
-                            ui.label(RichText::new(word).color(p.text_chat));
-                        }
-                    }
-                }
-                in_mention = !in_mention;
-            }
-        });
-    }
 }
 
 struct ListView<'a> {
@@ -2357,33 +2503,71 @@ fn message_list(
                         }
                     });
                 } else if !m.content.is_empty() {
-                    let text = resolve_mentions(&m.content, v.users, &channel_name);
-                    if m.pending || m.failed {
-                        ui.label(RichText::new(text).color(p.text_faint));
-                    } else {
-                        render_content(ui, p, &text);
-                    }
+                    let rc = crate::rich::RichCtx {
+                        pal: p,
+                        users: v.users,
+                        channel_name: &channel_name,
+                        images: v.images,
+                    };
+                    crate::rich::render(ui, &rc, &m.content, m.pending || m.failed);
                 }
                 if m.edited && !is_editing {
                     ui.label(RichText::new("(edited)").small().color(p.text_faint));
                 }
                 for a in &m.attachments {
-                    let size = human_size(a.size);
-                    let label = if size.is_empty() {
-                        format!("📎 {}", a.filename)
-                    } else {
-                        format!("📎 {} ({size})", a.filename)
+                    // images and GIFs show inline (scaled down); anything else is a link
+                    let shown = a.is_image() && a.size <= 12 * 1024 * 1024 && {
+                        let url = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
+                        media_block(ui, v.images, &url, &a.url, a.width, a.height, p)
                     };
-                    ui.hyperlink_to(label, &a.url);
+                    if !shown {
+                        let size = human_size(a.size);
+                        let label = if size.is_empty() {
+                            format!("📎 {}", a.filename)
+                        } else {
+                            format!("📎 {} ({size})", a.filename)
+                        };
+                        ui.hyperlink_to(label, &a.url);
+                    }
                 }
                 for e in &m.embeds {
+                    // GIF links (gifv/image embeds) show just the animation
+                    let media_only =
+                        matches!(e.kind.as_str(), "gifv" | "image") && e.image.is_some();
+                    if media_only {
+                        let img = e.image.as_ref().unwrap();
+                        let link = e.url.clone().unwrap_or_else(|| img.url.clone());
+                        if !media_block(ui, v.images, &img.url, &link, img.width, img.height, p) {
+                            ui.hyperlink_to("🖼 GIF", link);
+                        }
+                        continue;
+                    }
                     egui::Frame::none()
                         .fill(p.bg_secondary)
                         .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(8.0)
+                        .inner_margin(10.0)
                         .rounding(6.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(e).small().color(p.text_secondary));
+                            ui.set_max_width(440.0);
+                            if let Some(t) = &e.title {
+                                match &e.url {
+                                    Some(u) => {
+                                        ui.hyperlink_to(RichText::new(t).strong(), u);
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(t).strong().color(p.text_primary));
+                                    }
+                                }
+                            }
+                            if let Some(d) = &e.description {
+                                ui.label(RichText::new(d).small().color(p.text_secondary));
+                            }
+                            if let Some(img) = &e.image {
+                                let link = e.url.clone().unwrap_or_else(|| img.url.clone());
+                                media_block(
+                                    ui, v.images, &img.url, &link, img.width, img.height, p,
+                                );
+                            }
                         });
                 }
                 if m.failed {
@@ -2448,6 +2632,53 @@ fn message_list(
     }
     ui.add_space(12.0);
     action
+}
+
+/// Show an image/GIF scaled to fit 360x300. Returns false if images are off.
+fn media_block(
+    ui: &mut egui::Ui,
+    images: &Images,
+    url: &str,
+    link: &str,
+    w: u32,
+    h: u32,
+    p: &Palette,
+) -> bool {
+    if !images.enabled {
+        return false;
+    }
+    let (max_w, max_h) = (360.0_f32, 300.0_f32);
+    let pic = images.media_image(url, 360);
+    // size the box from the real image if loaded, else from the reported size
+    let (iw, ih) = match &pic {
+        Some(pic) => (pic.size[0] as f32, pic.size[1] as f32),
+        None if w > 0 && h > 0 => (w as f32, h as f32),
+        None => (240.0, 160.0),
+    };
+    let scale = (max_w / iw).min(max_h / ih).min(1.0);
+    let size = Vec2::new((iw * scale).max(16.0), (ih * scale).max(16.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    match pic {
+        Some(pic) => {
+            egui::Image::new((pic.tex.id(), size))
+                .rounding(6.0)
+                .paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, 6.0, p.bg_secondary);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Loading…",
+                FontId::proportional(12.0),
+                p.text_faint,
+            );
+        }
+    }
+    if resp.on_hover_text("Open in browser").clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+    }
+    true
 }
 
 /// Group consecutive messages from the same author sent within 7 minutes.

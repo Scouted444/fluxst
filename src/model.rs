@@ -59,6 +59,8 @@ pub struct Guild {
     pub id: String,
     pub name: String,
     pub icon: Option<String>,
+    /// `None` means "this update didn't include emojis".
+    pub emojis: Option<Vec<CustomEmoji>>,
     /// `None` means "this update didn't include channels, keep the ones we have".
     pub channels: Option<Vec<Channel>>,
 }
@@ -67,7 +69,63 @@ pub struct Guild {
 pub struct Attachment {
     pub filename: String,
     pub url: String,
+    pub proxy_url: Option<String>,
     pub size: u64,
+    pub content_type: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        self.content_type.starts_with("image/")
+            || [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                .iter()
+                .any(|e| self.filename.to_lowercase().ends_with(e))
+    }
+}
+
+/// An image (or GIF) shown inside a message, from an attachment or embed.
+#[derive(Clone, Debug)]
+pub struct MediaRef {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Embed {
+    pub kind: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub image: Option<MediaRef>,
+}
+
+/// A server's custom emoji.
+#[derive(Clone, Debug)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+}
+
+pub fn parse_emoji(v: &Value) -> Option<CustomEmoji> {
+    Some(CustomEmoji {
+        id: s(v, "id")?,
+        name: s(v, "name")?,
+        animated: v.get("animated").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_media(v: Option<&Value>) -> Option<MediaRef> {
+    let v = v?;
+    let url = s(v, "proxy_url").or_else(|| s(v, "url"))?;
+    Some(MediaRef {
+        url,
+        width: v.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+        height: v.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +144,7 @@ pub struct Message {
     pub timestamp: String,
     pub edited: bool,
     pub attachments: Vec<Attachment>,
-    pub embeds: Vec<String>,
+    pub embeds: Vec<Embed>,
     pub reply: Option<ReplyPreview>,
     pub nonce: Option<String>,
     pub has_content: bool,
@@ -179,11 +237,16 @@ pub fn parse_guild(v: &Value) -> Option<(Guild, Vec<User>)> {
     let icon = s(props, "icon")
         .or_else(|| s(v, "icon"))
         .filter(|x| !x.is_empty());
+    let emojis = v
+        .get("emojis")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(parse_emoji).collect());
     Some((
         Guild {
             id,
             name,
             icon,
+            emojis,
             channels,
         },
         users,
@@ -202,7 +265,11 @@ pub fn parse_message(v: &Value) -> Option<Message> {
                     Some(Attachment {
                         filename: s(x, "filename").unwrap_or_else(|| "file".into()),
                         url: s(x, "url").or_else(|| s(x, "proxy_url"))?,
+                        proxy_url: s(x, "proxy_url"),
                         size: x.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        content_type: s(x, "content_type").unwrap_or_default(),
+                        width: x.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        height: x.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
                     })
                 })
                 .collect()
@@ -213,16 +280,20 @@ pub fn parse_message(v: &Value) -> Option<Message> {
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(|e| {
-                    let title = s(e, "title");
-                    let desc = s(e, "description");
-                    match (title, desc) {
-                        (Some(t), Some(d)) => Some(format!("{t} - {}", truncate(&d, 200))),
-                        (Some(t), None) => Some(t),
-                        (None, Some(d)) => Some(truncate(&d, 200)),
-                        (None, None) => None,
+                .map(|e| {
+                    let kind = s(e, "type").unwrap_or_default();
+                    // GIF embeds: prefer an animated image over video (no video player here)
+                    let image =
+                        parse_media(e.get("image")).or_else(|| parse_media(e.get("thumbnail")));
+                    Embed {
+                        kind,
+                        title: s(e, "title"),
+                        description: s(e, "description").map(|d| truncate(&d, 300)),
+                        url: s(e, "url"),
+                        image,
                     }
                 })
+                .filter(|e| e.title.is_some() || e.description.is_some() || e.image.is_some())
                 .collect()
         })
         .unwrap_or_default();
