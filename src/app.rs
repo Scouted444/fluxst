@@ -2389,7 +2389,9 @@ impl App {
                     crate::icons::paint(
                         ui.painter(),
                         ir.shrink(1.0),
-                        if icon == "#" {
+                        if channel.as_ref().map(|c| c.is_voice()).unwrap_or(false) {
+                            crate::icons::Icon::Speaker
+                        } else if icon == "#" {
                             crate::icons::Icon::Hash
                         } else {
                             crate::icons::Icon::User

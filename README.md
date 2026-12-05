@@ -43,6 +43,8 @@ yourself.
 - Click an image to view it full-size inside the app
 - Voice messages: record with the mic button, play them back with a waveform player
 - Paste pictures (Ctrl+V) and copied files or videos straight into the message box
+- Voice and video calls: join server voice channels, call DMs and groups (with ringing),
+  camera, mute/deafen, speaking indicators and a video tile grid (powered by LiveKit, like Fluxer)
 
 ### Why the RAM stays low
 

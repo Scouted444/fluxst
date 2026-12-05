@@ -111,15 +111,13 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Phone | Icon::PhoneOff => {
             // a handset: thick arc with ear and mouth pieces
-            let rot = if icon == Icon::PhoneOff {
-                PI * 0.75
+            // talk: diagonal handset bulging bottom-left; hang up: lying flat
+            let (a0, a1, cc) = if icon == Icon::PhoneOff {
+                (PI * 1.05, PI * 1.95, at(r, 0.5, 0.68))
             } else {
-                0.0
+                (PI * 0.3, PI * 1.2, at(r, 0.56, 0.44))
             };
-            let cc = at(r, 0.5, 0.5);
             let rad = w * 0.3;
-            let a0 = PI * 0.55 + rot;
-            let a1 = PI * 1.45 + rot;
             let thick = Stroke::new(w * 0.14, color);
             painter.add(Shape::line(arc(cc, rad, a0, a1, 14), thick));
             for a in [a0, a1] {
