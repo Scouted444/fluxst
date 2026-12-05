@@ -1,0 +1,44 @@
+error[E0425]: cannot find value `api` in this scope
+   --> src/net.rs:867:29
+    |
+867 |             if let Err(e) = api.call(Method::POST, &path, Some(json!({}))).await {
+    |                             ^^^ not found in this scope
+
+error[E0425]: cannot find value `api` in this scope
+   --> src/net.rs:873:21
+    |
+873 |             let _ = api.call(Method::POST, &path, Some(json!({}))).await;
+    |                     ^^^ not found in this scope
+
+error[E0728]: `await` is only allowed inside `async` functions and blocks
+   --> src/net.rs:867:76
+    |
+722 | / fn handle_cmd(
+723 | |     cmd: Cmd,
+724 | |     http: &Client,
+725 | |     out: &Out,
+...   |
+729 | |     img_sem: &Arc<tokio::sync::Semaphore>,
+730 | | ) {
+    | |_- this is not `async`
+...
+867 |               if let Err(e) = api.call(Method::POST, &path, Some(json!({}))).await {
+    |                                                                              ^^^^^ only allowed inside `async` functions and blocks
+
+error[E0728]: `await` is only allowed inside `async` functions and blocks
+   --> src/net.rs:873:68
+    |
+722 | / fn handle_cmd(
+723 | |     cmd: Cmd,
+724 | |     http: &Client,
+725 | |     out: &Out,
+...   |
+729 | |     img_sem: &Arc<tokio::sync::Semaphore>,
+730 | | ) {
+    | |_- this is not `async`
+...
+873 |               let _ = api.call(Method::POST, &path, Some(json!({}))).await;
+    |                                                                      ^^^^^ only allowed inside `async` functions and blocks
+
+--
+error: could not compile `fluxst` (bin "fluxst") due to 4 previous errors; 51 warnings emitted
