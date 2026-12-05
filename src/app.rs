@@ -189,6 +189,7 @@ pub struct App {
     deafened: bool,
     /// incoming calls you've declined or answered
     dismissed_ring: HashSet<String>,
+    friends_asked: bool,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -281,6 +282,7 @@ impl App {
             mic_muted: false,
             deafened: false,
             dismissed_ring: HashSet::new(),
+            friends_asked: false,
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -1685,8 +1687,8 @@ impl App {
     // ------------------------------------------------------------ main UI
 
     /// Right-hand list of people seen in this server, split by online/offline.
-    fn member_list(&mut self, ctx: &egui::Context, guild_id: &str) {
-        let p = self.pal;
+    /// People to list for a server: everyone seen talking or in voice there.
+    fn guild_people(&self, guild_id: &str) -> Vec<String> {
         let channel_ids: Vec<String> = self
             .guilds
             .iter()
@@ -1704,6 +1706,35 @@ impl App {
                 }
             }
         }
+        for vs in self.voice.values() {
+            if vs.guild_id.as_deref() == Some(guild_id) && !ids.contains(&vs.user_id) {
+                ids.push(vs.user_id.clone());
+            }
+        }
+        ids
+    }
+
+    /// People for Home / a 1-on-1 DM: your friends and everyone you DM with.
+    fn home_people(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for u in self.ex.friends.iter().flatten() {
+            if !ids.contains(&u.id) {
+                ids.push(u.id.clone());
+            }
+        }
+        for c in &self.dms {
+            for u in &c.recipients {
+                if !ids.contains(&u.id) {
+                    ids.push(u.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// The right-hand people list, split into online and offline.
+    fn member_list(&mut self, ctx: &egui::Context, mut ids: Vec<String>, heading: &str) {
+        let p = self.pal;
         if let Some(me) = &self.me {
             if !ids.contains(&me.id) {
                 ids.push(me.id.clone());
@@ -1748,6 +1779,56 @@ impl App {
                     .inner_margin(Margin::symmetric(8.0, 12.0)),
             )
             .show(ctx, |ui| {
+                let total = online.len() + offline.len();
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(heading)
+                            .font(crate::fonts::bold(16.0))
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        // little "x online" pill
+                        let txt = format!("{} online", online.len());
+                        let g =
+                            ui.painter()
+                                .layout_no_wrap(txt, crate::fonts::bold(11.0), p.success);
+                        let (r, _) =
+                            ui.allocate_exact_size(g.size() + Vec2::new(22.0, 8.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            r,
+                            9.0,
+                            crate::theme::lerp(p.bg_secondary, p.success, 0.15),
+                        );
+                        ui.painter().circle_filled(
+                            egui::pos2(r.left() + 9.0, r.center().y),
+                            3.5,
+                            p.success,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(r.left() + 16.0, r.center().y - g.size().y / 2.0),
+                            g,
+                            p.success,
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                if total <= 1 && heading == "Active now" {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("It's quiet for now…")
+                                .font(crate::fonts::bold(14.0))
+                                .color(p.text_muted),
+                        );
+                        ui.label(
+                            RichText::new("When friends are online, they'll show up here.")
+                                .size(12.5)
+                                .color(p.text_faint),
+                        );
+                    });
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2354,6 +2435,14 @@ impl App {
             }
         }
 
+        if self.selected_channel.is_none()
+            && self.selected_guild.is_none()
+            && self.show_members
+            && ctx.screen_rect().width() > 940.0
+        {
+            let ids = self.home_people();
+            self.member_list(ctx, ids, "Active now");
+        }
         let Some(channel_id) = self.selected_channel.clone() else {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(p.bg_primary))
@@ -2420,11 +2509,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let in_guild = channel
-                            .as_ref()
-                            .map(|c| c.guild_id.is_some())
-                            .unwrap_or(false);
-                        if in_guild {
+                        {
                             let on = self.show_members;
                             if crate::icons::button_colored(
                                 ui,
@@ -2518,8 +2603,19 @@ impl App {
             });
 
         if self.show_members && ctx.screen_rect().width() > 940.0 {
-            if let Some(gid) = channel.as_ref().and_then(|c| c.guild_id.clone()) {
-                self.member_list(ctx, &gid);
+            match &channel {
+                Some(c) if c.guild_id.is_some() => {
+                    let ids = self.guild_people(c.guild_id.as_deref().unwrap_or_default());
+                    self.member_list(ctx, ids, "Members");
+                }
+                Some(c) if c.kind == CH_GROUP_DM => {
+                    let ids = c.recipients.iter().map(|u| u.id.clone()).collect();
+                    self.member_list(ctx, ids, "In this group");
+                }
+                _ => {
+                    let ids = self.home_people();
+                    self.member_list(ctx, ids, "Active now");
+                }
             }
         }
 
@@ -3692,6 +3788,14 @@ impl eframe::App for App {
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
+        }
+        if self.screen == Screen::Main
+            && !self.friends_asked
+            && self.me.is_some()
+            && self.demo.is_none()
+        {
+            self.friends_asked = true;
+            self.send(Cmd::FetchFriends);
         }
         if self.screen == Screen::Main {
             self.shortcuts(ctx);
@@ -5423,7 +5527,13 @@ fn media_block(
 }
 
 /// Names get a soft per-user tint so conversations are easier to follow.
-fn name_color(id: &str, p: &Palette) -> Color32 {
+fn name_color(_id: &str, p: &Palette) -> Color32 {
+    // plain names (no per-person tint)
+    p.text_primary
+}
+
+#[allow(dead_code)]
+fn tinted_name_color(id: &str, p: &Palette) -> Color32 {
     crate::theme::lerp(
         id_color(id),
         p.text_primary,
