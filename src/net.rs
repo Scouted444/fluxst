@@ -106,6 +106,12 @@ pub enum Cmd {
         guild_id: String,
         name: String,
     },
+    /// Start listening for games' rich presence (once).
+    StartRpc,
+    /// Look up a game's name and icon from its Discord application ID.
+    ResolveApp(String),
+    /// Set (or clear with null) your custom status.
+    SetCustomStatus(Value),
     Logout,
 }
 
@@ -241,7 +247,22 @@ pub enum Ev {
         dms: Vec<Channel>,
         users: Vec<User>,
         status: Option<String>,
+        /// your own custom status, so it can be put back after a game ends
+        custom_status: Value,
+        presences: Vec<(String, Option<String>, Option<String>)>,
     },
+    /// someone's status / custom status changed: (user id, status, custom status text)
+    Presence {
+        user_id: String,
+        status: Option<String>,
+        custom: Option<String>,
+    },
+    AppInfo {
+        id: String,
+        name: Option<String>,
+        icon: Option<String>,
+    },
+    Rpc(crate::rpc::RpcEvent),
     GuildUpsert {
         guild: Guild,
         users: Vec<User>,
@@ -720,6 +741,31 @@ fn handle_cmd(
             };
             tokio::spawn(fetch_image(http.clone(), img_sem.clone(), w, out.clone()));
         }
+        Cmd::StartRpc => {
+            let (tx, mut rx) = unbounded_channel::<crate::rpc::RpcEvent>();
+            tokio::spawn(crate::rpc::serve(tx));
+            let out = out.clone();
+            tokio::spawn(async move {
+                while let Some(e) = rx.recv().await {
+                    out.send(Ev::Rpc(e));
+                }
+            });
+        }
+        Cmd::ResolveApp(id) => {
+            let (http, out) = (http.clone(), out.clone());
+            tokio::spawn(async move {
+                let url = format!("https://discord.com/api/v10/oauth2/applications/{id}/rpc");
+                let v: Value = match http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                out.send(Ev::AppInfo {
+                    id,
+                    name: s(&v, "name"),
+                    icon: s(&v, "icon"),
+                });
+            });
+        }
         Cmd::Logout => {
             if let Some(s) = session.take() {
                 let _ = s.stop.send(true);
@@ -912,6 +958,18 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                     out.send(Ev::Gifs { query, items });
                 }
                 Err(e) => out.send(Ev::Toast(format!("GIF search failed: {}", e.message))),
+            }
+        }
+        Cmd::SetCustomStatus(value) => {
+            let body = json!({ "custom_status": value });
+            if let Err(e) = api
+                .call(Method::PATCH, "/users/@me/settings", Some(body))
+                .await
+            {
+                out.send(Ev::Toast(format!(
+                    "Couldn't update your activity status: {}",
+                    e.message
+                )));
             }
         }
         Cmd::GifShared { slug, query } => {
@@ -1753,6 +1811,19 @@ async fn gateway_once(
     }
 }
 
+/// (user id, status, custom status text) from a presence object.
+fn parse_presence(p: &Value) -> Option<(String, Option<String>, Option<String>)> {
+    let user_id = p
+        .get("user")
+        .and_then(|u| s(u, "id"))
+        .or_else(|| s(p, "user_id"))?;
+    let custom = p
+        .get("custom_status")
+        .and_then(|c| s(c, "text"))
+        .filter(|t| !t.is_empty());
+    Some((user_id, s(p, "status"), custom))
+}
+
 fn dispatch(name: &str, d: &Value, out: &Out) {
     match name {
         "READY" => {
@@ -1780,13 +1851,40 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 .map(|a| a.iter().filter_map(|c| parse_channel(c, None)).collect())
                 .unwrap_or_default();
             let status = d.get("user_settings").and_then(|u| s(u, "status"));
+            let custom_status = d
+                .get("user_settings")
+                .and_then(|u| u.get("custom_status"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut presences = Vec::new();
+            let lists = std::iter::once(d.get("presences")).chain(
+                d.get("guilds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| g.get("presences")),
+            );
+            for list in lists.flatten().filter_map(Value::as_array) {
+                presences.extend(list.iter().filter_map(parse_presence));
+            }
             out.send(Ev::Ready {
                 me,
                 guilds,
                 dms,
                 users,
                 status,
+                custom_status,
+                presences,
             });
+        }
+        "PRESENCE_UPDATE" => {
+            if let Some((user_id, status, custom)) = parse_presence(d) {
+                out.send(Ev::Presence {
+                    user_id,
+                    status,
+                    custom,
+                });
+            }
         }
         "USER_SETTINGS_UPDATE" => {
             if let Some(st) = s(d, "status") {
@@ -1804,6 +1902,20 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
             }
             if let Some((guild, users)) = parse_guild(d) {
                 out.send(Ev::GuildUpsert { guild, users });
+            }
+            for p in d
+                .get("presences")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some((user_id, status, custom)) = parse_presence(p) {
+                    out.send(Ev::Presence {
+                        user_id,
+                        status,
+                        custom,
+                    });
+                }
             }
         }
         "GUILD_DELETE" => {

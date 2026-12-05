@@ -14,6 +14,10 @@ pub struct Prefs {
     pub show_pictures: bool,
     pub play_gifs: bool,
     pub extra_fonts: bool,
+    /// listen for games' Discord rich presence
+    pub rpc_enabled: bool,
+    /// put the detected game in your custom status
+    pub share_activity: bool,
     pub clock_24h: bool,
     pub enter_sends: bool,
     pub send_typing: bool,
@@ -34,6 +38,8 @@ impl Default for Prefs {
             show_pictures: true,
             play_gifs: true,
             extra_fonts: true,
+            rpc_enabled: true,
+            share_activity: true,
             clock_24h: false,
             enter_sends: true,
             send_typing: true,

@@ -11,7 +11,9 @@ mod fonts;
 mod images;
 mod model;
 mod net;
+mod presence;
 mod rich;
+mod rpc;
 mod settings;
 mod theme;
 

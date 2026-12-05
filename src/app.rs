@@ -41,6 +41,7 @@ enum MsgAction {
     Copy(String),
     LoadOlder(String),
     Retry(String, String),
+    ShowUser(String),
 }
 
 pub struct App {
@@ -87,6 +88,7 @@ pub struct App {
     pub(crate) ex: Extras,
     pub(crate) fonts: Fonts,
     pub(crate) invite_base: String,
+    pub(crate) pr: crate::presence::PresenceState,
     ram_checked: Option<Instant>,
     toast: Option<(String, Instant)>,
 
@@ -152,6 +154,7 @@ impl App {
             ex: Extras::default(),
             fonts: Fonts::default(),
             invite_base: String::new(),
+            pr: Default::default(),
             cfg,
         };
         app.apply_prefs(&cc.egui_ctx);
@@ -469,8 +472,24 @@ impl App {
                     dms,
                     users,
                     status,
+                    custom_status,
+                    presences,
                 } => {
                     self.busy = None;
+                    // a leftover game status from last time isn't "yours" to restore
+                    let leftover = custom_status
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|t| crate::rpc::decode_status(t).is_some())
+                        .unwrap_or(false);
+                    self.pr.my_custom = if leftover {
+                        serde_json::Value::Null
+                    } else {
+                        custom_status
+                    };
+                    for (id, st, custom) in presences {
+                        self.pr.presences.insert(id, (st, custom));
+                    }
                     for u in users.iter().chain(std::iter::once(&me)) {
                         self.remember_user(u);
                     }
@@ -649,6 +668,28 @@ impl App {
                     }
                 }
                 Ev::StatusChanged(s) => self.status = s,
+                Ev::Presence {
+                    user_id,
+                    status,
+                    custom,
+                } => {
+                    let is_me = self.me.as_ref().map(|m| m.id == user_id).unwrap_or(false);
+                    if is_me {
+                        // you changed your status in another app: remember it to restore later
+                        if let Some(t) = &custom {
+                            if crate::rpc::decode_status(t).is_none() {
+                                self.pr.my_custom = serde_json::json!({ "text": t });
+                            }
+                        }
+                    }
+                    self.pr.presences.insert(user_id, (status, custom));
+                }
+                Ev::AppInfo { id, name, icon } => {
+                    self.pr
+                        .apps
+                        .insert(id, crate::presence::AppEntry { name, icon });
+                }
+                Ev::Rpc(e) => self.handle_rpc(e),
                 Ev::AccountOk(msg) => {
                     let kind = self.st.busy.take();
                     self.st.sudo = None;
@@ -1302,6 +1343,7 @@ impl App {
                 }
             }
             MsgAction::Copy(text) => ctx.copy_text(text),
+            MsgAction::ShowUser(id) => self.pr.user_card = Some(id),
             MsgAction::Retry(channel_id, local_id) => {
                 let content = self
                     .messages
@@ -1478,13 +1520,18 @@ impl App {
                                                 c.recipients.first().and_then(|u| u.avatar.clone())
                                             });
                                         let tex = self.images.user(&first, hash.as_deref(), 64);
+                                        let sub = if c.kind == CH_DM {
+                                            self.activity_line(&first)
+                                        } else {
+                                            None
+                                        };
                                         if nav_row(
                                             ui,
                                             &p,
                                             &title,
                                             selected,
                                             unread,
-                                            RowIcon::Avatar(&first, tex),
+                                            RowIcon::Avatar(&first, tex, sub),
                                         )
                                         .clicked()
                                         {
@@ -1628,7 +1675,15 @@ impl App {
                             "invisible" => "Invisible",
                             _ => "Online",
                         };
-                        ui.label(RichText::new(st).small().color(p.text_muted));
+                        match self.my_activity_line() {
+                            Some(line) => {
+                                ui.label(RichText::new(line).small().color(p.success))
+                                    .on_hover_text("Shown as your status while you play");
+                            }
+                            None => {
+                                ui.label(RichText::new(st).small().color(p.text_muted));
+                            }
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let gear = ui.add(
@@ -2004,6 +2059,10 @@ impl eframe::App for App {
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
         }
+        self.presence_tick();
+        if self.screen == Screen::Main && !self.settings_open {
+            self.user_card_window(ctx);
+        }
         // Keep GIFs moving while one is on screen.
         if self.images.animating.get() {
             ctx.request_repaint_after(Duration::from_millis(40));
@@ -2171,7 +2230,8 @@ fn rail_button(
 
 enum RowIcon<'a> {
     Text(&'a str),
-    Avatar(&'a str, Option<egui::TextureHandle>),
+    /// user id, avatar texture, optional second line (activity / custom status)
+    Avatar(&'a str, Option<egui::TextureHandle>, Option<String>),
 }
 
 /// A sidebar row (channel or DM) with hover/selected backgrounds.
@@ -2201,6 +2261,7 @@ fn nav_row(
         p.text_muted
     };
     let mut x = rect.left() + 8.0;
+    let mut subtitle: Option<String> = None;
     match icon {
         RowIcon::Text(t) => {
             painter.text(
@@ -2212,21 +2273,38 @@ fn nav_row(
             );
             x += 24.0;
         }
-        RowIcon::Avatar(id, tex) => {
+        RowIcon::Avatar(id, tex, sub) => {
             let r = egui::Rect::from_center_size(
                 egui::pos2(x + 16.0, rect.center().y),
                 Vec2::splat(32.0),
             );
             paint_avatar(ui, r, id, text, tex.as_ref());
             x += 42.0;
+            subtitle = sub;
         }
     }
-    let font = FontId::proportional(15.0);
+    let width = rect.right() - x - 8.0;
     let galley = ui
         .painter()
-        .layout(text.to_string(), font, color, rect.right() - x - 8.0);
-    let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
-    painter.galley(pos, galley, color);
+        .layout(text.to_string(), FontId::proportional(15.0), color, width);
+    match subtitle {
+        Some(sub) => {
+            let sub_g = ui.painter().layout(
+                truncate(&sub, 40),
+                FontId::proportional(11.5),
+                p.text_faint,
+                width,
+            );
+            let total = galley.size().y + sub_g.size().y;
+            let top = rect.center().y - total / 2.0;
+            painter.galley(egui::pos2(x, top), galley.clone(), color);
+            painter.galley(egui::pos2(x, top + galley.size().y), sub_g, p.text_faint);
+        }
+        None => {
+            let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+            painter.galley(pos, galley, color);
+        }
+    }
     if unread && !selected {
         let pill = egui::Rect::from_center_size(
             egui::pos2(ui.max_rect().left() - 6.0, rect.center().y),
@@ -2438,19 +2516,37 @@ fn message_list(
                                 .small()
                                 .color(p.text_faint),
                         );
-                        ui.label(
-                            RichText::new(m.author_name())
-                                .strong()
-                                .color(p.text_primary),
+                        let name = ui.add(
+                            egui::Label::new(
+                                RichText::new(m.author_name())
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .sense(Sense::click()),
                         );
+                        if name
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = Some(MsgAction::ShowUser(m.author.id.clone()));
+                        }
                     });
                 } else if !grouped {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(m.author_name())
-                                .strong()
-                                .color(p.text_primary),
+                        let name = ui.add(
+                            egui::Label::new(
+                                RichText::new(m.author_name())
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .sense(Sense::click()),
                         );
+                        if name
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            action = Some(MsgAction::ShowUser(m.author.id.clone()));
+                        }
                         ui.label(
                             RichText::new(format_time(&m.timestamp, v.prefs.clock_24h, false))
                                 .small()

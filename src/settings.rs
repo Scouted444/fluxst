@@ -17,6 +17,7 @@ pub enum Page {
     Appearance,
     Chat,
     Performance,
+    Activity,
     About,
 }
 
@@ -365,6 +366,7 @@ impl App {
                     group(ui, "APP SETTINGS");
                     self.nav_item(ui, Page::Appearance, "Appearance");
                     self.nav_item(ui, Page::Chat, "Chat");
+                    self.nav_item(ui, Page::Activity, "Activity");
                     self.nav_item(ui, Page::Performance, "Performance");
                     self.nav_item(ui, Page::About, "About Fluxst");
                     ui.add_space(8.0);
@@ -461,6 +463,7 @@ impl App {
                             Page::Appearance => self.page_appearance(ui),
                             Page::Chat => self.page_chat(ui),
                             Page::Performance => self.page_performance(ui),
+                            Page::Activity => self.page_activity(ui),
                             Page::About => self.page_about(ui),
                         }
                         ui.add_space(40.0);
