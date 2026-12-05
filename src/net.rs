@@ -198,6 +198,10 @@ pub enum Ev {
         nonce: String,
         error: String,
     },
+    SendOk {
+        channel_id: String,
+        nonce: String,
+    },
     Typing {
         channel_id: String,
         user_id: String,
@@ -473,6 +477,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
     let http = Client::builder()
         .user_agent(UA)
         .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
         .build()
         .expect("http client");
     let (itx, mut irx) = unbounded_channel::<Internal>();
@@ -671,17 +676,28 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 .call(Method::POST, &path, Some(Value::Object(body)))
                 .await
             {
-                Ok(v) => {
-                    if let Some(mut m) = parse_message(&v) {
+                Ok(v) => match parse_message(&v) {
+                    Some(mut m) => {
                         m.nonce = Some(nonce);
                         out.send(Ev::MessageNew(m));
                     }
+                    None => out.send(Ev::SendOk { channel_id, nonce }),
+                },
+                Err(e) => {
+                    let error = match e.code.as_str() {
+                        "MISSING_PERMISSIONS" | "ACCESS_DENIED" => {
+                            "You don't have permission to send messages here.".to_string()
+                        }
+                        "UNAUTHORIZED" => "Your session expired. Log in again.".to_string(),
+                        _ if e.message.is_empty() => format!("Error {}", e.status),
+                        _ => e.message,
+                    };
+                    out.send(Ev::SendFailed {
+                        channel_id,
+                        nonce,
+                        error,
+                    })
                 }
-                Err(e) => out.send(Ev::SendFailed {
-                    channel_id,
-                    nonce,
-                    error: e.message,
-                }),
             }
         }
         Cmd::Edit {

@@ -91,6 +91,7 @@ pub struct Message {
     // local-only state
     pub pending: bool,
     pub failed: bool,
+    pub error: Option<String>,
 }
 
 impl Message {
@@ -242,6 +243,7 @@ pub fn parse_message(v: &Value) -> Option<Message> {
         nonce: s(v, "nonce"),
         pending: false,
         failed: false,
+        error: None,
     })
 }
 

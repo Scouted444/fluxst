@@ -37,6 +37,7 @@ enum MsgAction {
     Delete(String, String),
     Copy(String),
     LoadOlder(String),
+    Retry(String, String),
 }
 
 pub struct App {
@@ -395,6 +396,17 @@ impl App {
                     entry.error = Some(error);
                 }
                 Ev::MessageNew(m) => self.add_message(m),
+                Ev::SendOk { channel_id, nonce } => {
+                    if let Some(entry) = self.messages.get_mut(&channel_id) {
+                        if let Some(m) = entry
+                            .list
+                            .iter_mut()
+                            .find(|m| m.nonce.as_deref() == Some(nonce.as_str()))
+                        {
+                            m.pending = false;
+                        }
+                    }
+                }
                 Ev::MessageEdited(m) => {
                     if let Some(entry) = self.messages.get_mut(&m.channel_id) {
                         if let Some(old) = entry.list.iter_mut().find(|x| x.id == m.id) {
@@ -429,6 +441,7 @@ impl App {
                         {
                             m.pending = false;
                             m.failed = true;
+                            m.error = Some(error.clone());
                         }
                     }
                     self.toast = Some((format!("Message not sent: {error}"), Instant::now()));
@@ -676,6 +689,7 @@ impl App {
             return;
         };
         if text.is_empty() {
+            self.composer.clear();
             return;
         }
         let nonce = self.next_nonce();
@@ -1057,6 +1071,21 @@ impl App {
                 }
             }
             MsgAction::Copy(text) => ctx.copy_text(text),
+            MsgAction::Retry(channel_id, local_id) => {
+                let content = self
+                    .messages
+                    .get_mut(&channel_id)
+                    .and_then(|e| {
+                        let pos = e.list.iter().position(|m| m.id == local_id)?;
+                        e.list.remove(pos)
+                    })
+                    .map(|m| m.content);
+                if let Some(content) = content {
+                    let saved = std::mem::replace(&mut self.composer, content);
+                    self.send_message();
+                    self.composer = saved;
+                }
+            }
             MsgAction::LoadOlder(channel_id) => {
                 if let Some(e) = self.messages.get_mut(&channel_id) {
                     if !e.loading {
@@ -1410,42 +1439,60 @@ impl App {
                 }
 
                 let composer_id = egui::Id::new("composer");
-                let had_focus = ui.memory(|m| m.has_focus(composer_id));
                 let enter_sends = self.cfg.prefs.enter_sends;
-                let send = had_focus
-                    && ui.input_mut(|i| {
-                        let pressed = i.key_pressed(egui::Key::Enter);
-                        if enter_sends {
-                            pressed
-                                && !i.modifiers.shift
-                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        } else {
-                            pressed
-                                && i.modifiers.command
-                                && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                        }
-                    });
                 let before = self.composer.len();
                 let hint = if enter_sends {
                     format!("Message {title}")
                 } else {
                     format!("Message {title}  (Ctrl+Enter to send)")
                 };
+                let mut clicked_send = false;
                 let resp = egui::Frame::none()
                     .fill(p.bg_textarea)
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.composer)
-                                .id(composer_id)
-                                .frame(false)
-                                .desired_rows(1)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(hint),
-                        )
+                        ui.horizontal(|ui| {
+                            // send button on the right, text box fills the rest
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                                let has_text = !self.composer.trim().is_empty();
+                                let color = if has_text { p.brand } else { p.text_faint };
+                                let b = ui
+                                    .add_enabled(
+                                        has_text,
+                                        egui::Button::new(
+                                            RichText::new("➤").size(18.0).color(color),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Send");
+                                clicked_send = b.clicked();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.composer)
+                                        .id(composer_id)
+                                        .frame(false)
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(hint),
+                                )
+                            })
+                            .inner
+                        })
+                        .inner
                     })
                     .inner;
+                // Detect Enter after the text box has handled input. The box may have
+                // inserted a newline already; send_message trims it off.
+                let enter = resp.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter)
+                            && if enter_sends {
+                                !i.modifiers.shift
+                            } else {
+                                i.modifiers.command
+                            }
+                    });
+                let send = enter || clicked_send;
                 if self.composer.len() != before
                     && !self.composer.is_empty()
                     && self.cfg.prefs.send_typing
@@ -2057,11 +2104,16 @@ fn message_list(
                         });
                 }
                 if m.failed {
+                    let why = m.error.as_deref().unwrap_or("unknown error");
                     ui.label(
-                        RichText::new("Failed to send (right-click to remove)")
-                            .small()
-                            .color(p.danger),
+                        RichText::new(format!(
+                            "Couldn't send: {why}  (right-click to retry or remove)"
+                        ))
+                        .small()
+                        .color(p.danger),
                     );
+                } else if m.pending {
+                    ui.label(RichText::new("sending…").small().color(p.text_faint));
                 }
             });
         });
@@ -2079,6 +2131,10 @@ fn message_list(
         row.response.interact(Sense::click()).context_menu(|ui| {
             if !m.pending && !m.failed && ui.button("Reply").clicked() {
                 action = Some(MsgAction::Reply(m.id.clone(), m.author_name().to_string()));
+                ui.close_menu();
+            }
+            if m.failed && ui.button("Retry").clicked() {
+                action = Some(MsgAction::Retry(channel_id.to_string(), m.id.clone()));
                 ui.close_menu();
             }
             if ui.button("Copy Text").clicked() {
