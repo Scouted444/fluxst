@@ -862,16 +862,6 @@ fn handle_cmd(
             }
             gateway_send(json!({ "op": 4, "d": d }));
         }
-        Cmd::RingCall { channel_id } => {
-            let path = format!("/channels/{channel_id}/call/ring");
-            if let Err(e) = api.call(Method::POST, &path, Some(json!({}))).await {
-                out.send(Ev::Toast(format!("Couldn't ring: {}", e.message)));
-            }
-        }
-        Cmd::StopRinging { channel_id } => {
-            let path = format!("/channels/{channel_id}/call/stop-ringing");
-            let _ = api.call(Method::POST, &path, Some(json!({}))).await;
-        }
         Cmd::FetchAudio { url } => {
             let (http, out) = (http.clone(), out.clone());
             tokio::spawn(async move {
@@ -1013,6 +1003,16 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 }
                 Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {}", e.message))),
             }
+        }
+        Cmd::RingCall { channel_id } => {
+            let path = format!("/channels/{channel_id}/call/ring");
+            if let Err(e) = api.call(Method::POST, &path, Some(json!({}))).await {
+                out.send(Ev::Toast(format!("Couldn't ring: {}", e.message)));
+            }
+        }
+        Cmd::StopRinging { channel_id } => {
+            let path = format!("/channels/{channel_id}/call/stop-ringing");
+            let _ = api.call(Method::POST, &path, Some(json!({}))).await;
         }
         Cmd::React {
             channel_id,
