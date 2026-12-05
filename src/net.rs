@@ -1139,19 +1139,6 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
 
 // ---------------------------------------------------------------- images
 
-/// Percent-encode a URL path segment.
-fn url_encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn emoji_names_cache() -> Option<std::path::PathBuf> {
     Some(dirs::cache_dir()?.join("fluxst").join("emoji-names.json"))
 }
