@@ -375,12 +375,23 @@ impl App {
                     ui.painter().rect_filled(r, 0.0, p.border);
                     ui.add_space(8.0);
                     let (rect, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, 6.0, p.hover);
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                    if h > 0.0 {
+                        ui.painter()
+                            .rect_filled(rect, 6.0, p.danger.linear_multiply(0.15 * h));
                     }
+                    crate::icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 18.0 + 3.0 * h, rect.center().y),
+                            Vec2::splat(16.0),
+                        ),
+                        crate::icons::Icon::Logout,
+                        p.danger,
+                    );
                     ui.painter().text(
-                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                        egui::pos2(rect.left() + 36.0 + 3.0 * h, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "Log Out",
                         egui::FontId::proportional(15.0),
@@ -419,11 +430,10 @@ impl App {
                         },
                     ),
                 );
-                ui.painter().text(
-                    close_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "✖",
-                    egui::FontId::proportional(14.0),
+                crate::icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
+                    crate::icons::Icon::Close,
                     p.text_muted,
                 );
                 ui.painter().text(
@@ -476,22 +486,46 @@ impl App {
     }
 
     fn nav_item(&mut self, ui: &mut egui::Ui, page: Page, label: &str) {
+        use crate::icons::Icon;
         let p = self.pal;
         let selected = self.st.page == page;
         let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-        if selected {
-            ui.painter().rect_filled(rect, 6.0, p.selected);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 6.0, p.hover);
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        let h = crate::anim::hover(ui, resp.id, resp.hovered());
+        let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.16);
+        if sel > 0.0 {
+            ui.painter()
+                .rect_filled(rect, 6.0, p.selected.linear_multiply(sel));
+            // accent bar slides in on the selected page
+            let bar = egui::Rect::from_min_size(
+                rect.left_top() + Vec2::new(0.0, rect.height() * (1.0 - sel) / 2.0 + 6.0),
+                Vec2::new(3.0, (rect.height() - 12.0) * sel),
+            );
+            ui.painter().rect_filled(bar, 2.0, p.brand);
         }
-        let color = if selected || resp.hovered() {
-            p.text_primary
-        } else {
-            p.text_muted
+        if h > 0.0 && !selected {
+            ui.painter()
+                .rect_filled(rect, 6.0, p.hover.linear_multiply(h));
+        }
+        let color = crate::theme::lerp(p.text_muted, p.text_primary, h.max(sel));
+        let icon = match page {
+            Page::MyAccount => Icon::User,
+            Page::Profile => Icon::Pencil,
+            Page::Appearance => Icon::Paint,
+            Page::Chat => Icon::Chat,
+            Page::Activity => Icon::Gamepad,
+            Page::Performance => Icon::Gauge,
+            Page::About => Icon::Info,
         };
+        let x = rect.left() + 10.0 + 3.0 * h;
+        crate::icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+            icon,
+            if selected { p.brand_light } else { color },
+        );
         ui.painter().text(
-            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::pos2(x + 26.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(15.0),
@@ -1231,15 +1265,25 @@ impl App {
 
         field_label(ui, &p, "Theme");
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
             for choice in ThemeChoice::ALL {
-                let preview = Palette::new(choice, self.cfg.prefs.saturation);
+                let preview = Palette::new(choice, self.cfg.prefs.saturation, None);
                 let selected = self.cfg.prefs.theme == choice;
                 ui.vertical(|ui| {
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(120.0, 72.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(112.0, 68.0), Sense::click());
+                    let lift = crate::anim::hover(ui, resp.id, resp.hovered() || selected);
+                    let rect = rect.translate(Vec2::new(0.0, -2.0 * lift));
+                    if lift > 0.0 {
+                        ui.painter().rect_filled(
+                            rect.translate(Vec2::new(0.0, 3.0)).expand(1.0),
+                            9.0,
+                            Color32::from_black_alpha((40.0 * lift) as u8),
+                        );
+                    }
                     ui.painter().rect_filled(rect, 8.0, preview.bg_primary);
-                    let side = egui::Rect::from_min_size(rect.min, Vec2::new(36.0, rect.height()));
+                    let side = egui::Rect::from_min_size(rect.min, Vec2::new(32.0, rect.height()));
                     ui.painter().rect_filled(
                         side,
                         Rounding {
@@ -1251,13 +1295,30 @@ impl App {
                         preview.bg_secondary,
                     );
                     for i in 0..3 {
+                        let y = side.top() + 12.0 + i as f32 * 16.0;
+                        ui.painter().circle_filled(
+                            egui::pos2(side.center().x, y + 4.0),
+                            6.0,
+                            if i == 0 {
+                                preview.brand
+                            } else {
+                                preview.rail_item
+                            },
+                        );
+                    }
+                    for i in 0..3 {
                         let y = rect.top() + 14.0 + i as f32 * 16.0;
                         let line = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 46.0, y),
-                            Vec2::new(60.0 - i as f32 * 12.0, 6.0),
+                            egui::pos2(rect.left() + 42.0, y),
+                            Vec2::new(58.0 - i as f32 * 12.0, 6.0),
                         );
                         ui.painter().rect_filled(line, 3.0, preview.text_muted);
                     }
+                    let bubble = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 26.0, rect.bottom() - 16.0),
+                        Vec2::new(18.0, 8.0),
+                    );
+                    ui.painter().rect_filled(bubble, 4.0, preview.brand);
                     let stroke = if selected {
                         Stroke::new(2.5, p.brand)
                     } else if resp.hovered() {
@@ -1276,7 +1337,59 @@ impl App {
                         changed = true;
                     }
                 });
-                ui.add_space(8.0);
+            }
+        });
+
+        divider(ui, &p);
+        field_label(ui, &p, "Accent colour");
+        ui.horizontal(|ui| {
+            let mut custom = self.cfg.prefs.accent.is_some();
+            if ui
+                .checkbox(&mut custom, "Use my own accent colour")
+                .changed()
+            {
+                self.cfg.prefs.accent = if custom {
+                    Some([p.brand.r(), p.brand.g(), p.brand.b()])
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            if let Some(mut rgb) = self.cfg.prefs.accent {
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.cfg.prefs.accent = Some(rgb);
+                    changed = true;
+                }
+                for preset in [
+                    [88u8, 101, 242],
+                    [235, 69, 158],
+                    [237, 66, 69],
+                    [250, 140, 40],
+                    [254, 211, 48],
+                    [59, 165, 93],
+                    [26, 188, 156],
+                    [52, 152, 219],
+                    [155, 89, 182],
+                ] {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    let grow = crate::anim::hover(ui, resp.id, resp.hovered());
+                    ui.painter().circle_filled(
+                        r.center(),
+                        8.0 + 2.0 * grow,
+                        Color32::from_rgb(preset[0], preset[1], preset[2]),
+                    );
+                    if rgb == preset {
+                        ui.painter().circle_stroke(
+                            r.center(),
+                            10.5,
+                            Stroke::new(2.0, p.text_primary),
+                        );
+                    }
+                    if resp.clicked() {
+                        self.cfg.prefs.accent = Some(preset);
+                        changed = true;
+                    }
+                }
             }
         });
 
@@ -1359,6 +1472,65 @@ impl App {
             &mut self.cfg.prefs.clock_24h,
             "24-hour time",
             "Show 14:30 instead of 2:30 PM.",
+        );
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.animations,
+            "Animations",
+            "Hover effects, sliding pills, fading messages and the bouncing typing dots.",
+        );
+
+        divider(ui, &p);
+        field_label(ui, &p, "Emoji style");
+        ui.add_space(6.0);
+        const SAMPLE: [&str; 8] = ["😀", "😂", "🥰", "👍", "🔥", "🎉", "🐸", "❤\u{fe0f}"];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+            for style in crate::config::EmojiStyle::ALL {
+                let selected = self.cfg.prefs.emoji_style == style;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(170.0, 74.0), Sense::click());
+                let lift = crate::anim::hover(ui, resp.id, resp.hovered() || selected);
+                ui.painter().rect_filled(
+                    rect,
+                    8.0,
+                    crate::theme::lerp(p.bg_secondary_alt, p.bg_tertiary, lift),
+                );
+                ui.painter().text(
+                    rect.left_top() + Vec2::new(10.0, 8.0),
+                    egui::Align2::LEFT_TOP,
+                    style.label(),
+                    egui::FontId::proportional(14.0),
+                    if selected {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    },
+                );
+                for (i, glyph) in SAMPLE.iter().take(5).enumerate() {
+                    let r = egui::Rect::from_min_size(
+                        rect.left_top() + Vec2::new(10.0 + i as f32 * 31.0, 34.0),
+                        Vec2::splat(26.0),
+                    );
+                    crate::extras::paint_emoji_styled(ui, &self.images, r, glyph, style);
+                }
+                let stroke = if selected {
+                    Stroke::new(2.5, p.brand)
+                } else {
+                    Stroke::new(1.0, p.border)
+                };
+                ui.painter().rect_stroke(rect, 8.0, stroke);
+                if resp.clicked() && !selected {
+                    self.cfg.prefs.emoji_style = style;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(self.cfg.prefs.emoji_style.credit())
+                .small()
+                .color(p.text_faint),
         );
 
         if changed {

@@ -4,9 +4,22 @@
 //! textures in a cache with a memory budget, so RAM stays flat however much
 //! you scroll. Animated GIF/WebP frames are capped too.
 
+use crate::config::EmojiStyle;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+/// Emoji names, keyed by the sequence without FE0F: (full code points, Emojipedia-style slug).
+pub type EmojiNames = HashMap<String, (String, String)>;
+
+/// Where an emoji image stands.
+pub enum EmojiLook {
+    Ready(TextureHandle),
+    Loading,
+    /// no image anywhere (or images are turned off): draw the text glyph
+    Missing,
+}
 
 /// Total decoded pixel memory allowed in the cache.
 const BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -56,6 +69,14 @@ pub struct Images {
     order: RefCell<VecDeque<String>>,
     used: Cell<usize>,
     wanted: RefCell<Vec<Wanted>>,
+    /// which artwork Unicode emojis use
+    pub emoji_style: EmojiStyle,
+    names: RefCell<Option<Arc<EmojiNames>>>,
+    /// set when a style needs the emoji name list and it isn't here yet
+    pub names_wanted: Cell<bool>,
+    names_asked: Cell<bool>,
+    /// other URLs to try, in order, when a download fails
+    fallbacks: RefCell<HashMap<String, (u32, Vec<String>)>>,
 }
 
 impl Images {
@@ -90,15 +111,126 @@ impl Images {
             .map(|p| p.tex)
     }
 
-    /// A standard Unicode emoji, drawn in colour from Fluxer's emoji images.
-    /// `code` is the Twemoji-style code point string, e.g. "1f600" or "1f468-200d-1f4bb".
-    pub fn unicode_emoji(&self, code: &str) -> Option<TextureHandle> {
-        if self.static_cdn.is_empty() {
-            return None;
+    /// A standard Unicode emoji in the chosen style (falls back to Twemoji).
+    pub fn emoji(&self, seq: &str) -> Option<TextureHandle> {
+        match self.emoji_look(seq, self.emoji_style) {
+            EmojiLook::Ready(t) => Some(t),
+            _ => None,
         }
-        let url = format!("{}/emoji/{code}.svg", self.static_cdn);
-        self.pic(&format!("uemoji/{code}"), &url, 48, false)
-            .map(|p| p.tex)
+    }
+
+    pub fn emoji_look(&self, seq: &str, style: EmojiStyle) -> EmojiLook {
+        if !self.enabled {
+            return EmojiLook::Missing;
+        }
+        let tw = crate::rich::twemoji_code(seq);
+        let tw_url = self.twemoji_url(&tw);
+        let bare: String = seq.chars().filter(|c| *c != '\u{FE0F}').collect();
+        let bare_code = bare
+            .chars()
+            .map(|c| format!("{:x}", c as u32))
+            .collect::<Vec<_>>()
+            .join("-");
+        let (key, urls) = match style {
+            EmojiStyle::Twemoji => (format!("uemoji/{tw}"), vec![tw_url]),
+            EmojiStyle::FrankMoji => {
+                let names = self.names.borrow().clone();
+                let Some(names) = names else {
+                    if !self.names_asked.get() {
+                        self.names_wanted.set(true);
+                    }
+                    return EmojiLook::Loading;
+                };
+                match names.get(&bare) {
+                    Some((codes, slug)) => (
+                        format!("frank/{tw}"),
+                        vec![
+                            format!(
+                                "https://em-content.zobj.net/source/frankmoji/485/{slug}_{codes}.png"
+                            ),
+                            tw_url,
+                        ],
+                    ),
+                    None => (format!("uemoji/{tw}"), vec![tw_url]),
+                }
+            }
+            EmojiStyle::OpenMoji => {
+                if self.names.borrow().is_none() && !self.names_asked.get() {
+                    self.names_wanted.set(true);
+                }
+                let base = "https://raw.githubusercontent.com/hfg-gmuend/openmoji/master/color/svg";
+                let mut urls = vec![format!("{base}/{}.svg", bare_code.to_uppercase())];
+                let full = self
+                    .names
+                    .borrow()
+                    .as_ref()
+                    .and_then(|n| n.get(&bare).map(|(c, _)| c.clone()));
+                if let Some(full) = full {
+                    if full != bare_code {
+                        urls.push(format!("{base}/{}.svg", full.to_uppercase()));
+                    }
+                }
+                urls.push(tw_url);
+                (format!("open/{tw}"), urls)
+            }
+            EmojiStyle::Noto => (
+                format!("noto/{tw}"),
+                vec![
+                    format!(
+                        "https://raw.githubusercontent.com/googlefonts/noto-emoji/main/svg/emoji_u{}.svg",
+                        bare_code.replace('-', "_")
+                    ),
+                    tw_url,
+                ],
+            ),
+        };
+        if let Some(slot) = self.slots.borrow().get(&key) {
+            return match slot {
+                Slot::Ready(a) => EmojiLook::Ready(self.current(a).tex),
+                Slot::Loading => EmojiLook::Loading,
+                Slot::Failed => EmojiLook::Missing,
+            };
+        }
+        let mut urls = urls;
+        let first = urls.remove(0);
+        if !urls.is_empty() {
+            urls.reverse();
+            self.fallbacks.borrow_mut().insert(key.clone(), (64, urls));
+        }
+        self.slots.borrow_mut().insert(key.clone(), Slot::Loading);
+        self.wanted.borrow_mut().push(Wanted {
+            key,
+            url: first,
+            px: 64,
+            animate: false,
+        });
+        EmojiLook::Loading
+    }
+
+    fn twemoji_url(&self, code: &str) -> String {
+        if self.static_cdn.is_empty() {
+            format!("https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/svg/{code}.svg")
+        } else {
+            format!("{}/emoji/{code}.svg", self.static_cdn)
+        }
+    }
+
+    /// The emoji name list arrived (or failed: an empty list).
+    pub fn set_names(&self, names: EmojiNames) {
+        *self.names.borrow_mut() = Some(Arc::new(names));
+        // forget the Twemoji stand-ins picked while the list was loading
+        self.slots
+            .borrow_mut()
+            .retain(|k, _| !k.starts_with("frank/") && !k.starts_with("open/"));
+    }
+
+    /// True once per session when the name list should be fetched.
+    pub fn take_names_wanted(&self) -> bool {
+        if self.names_wanted.replace(false) && !self.names_asked.get() {
+            self.names_asked.set(true);
+            return true;
+        }
+        false
     }
 
     /// An image attachment or embed image, scaled to fit `px`.
@@ -178,6 +310,7 @@ impl Images {
         if out.is_empty() {
             return self.failed(key);
         }
+        self.fallbacks.borrow_mut().remove(&key);
         let total = if out.len() > 1 {
             out.iter().map(|(_, d)| d).sum()
         } else {
@@ -209,6 +342,29 @@ impl Images {
     }
 
     pub fn failed(&self, key: String) {
+        let next = {
+            let mut fb = self.fallbacks.borrow_mut();
+            match fb.get_mut(&key) {
+                Some((px, urls)) => {
+                    let px = *px;
+                    let url = urls.pop();
+                    if urls.is_empty() {
+                        fb.remove(&key);
+                    }
+                    url.map(|u| (px, u))
+                }
+                None => None,
+            }
+        };
+        if let Some((px, url)) = next {
+            self.wanted.borrow_mut().push(Wanted {
+                key,
+                url,
+                px,
+                animate: false,
+            });
+            return;
+        }
         self.slots.borrow_mut().insert(key, Slot::Failed);
     }
 
@@ -216,6 +372,7 @@ impl Images {
         self.slots.borrow_mut().clear();
         self.order.borrow_mut().clear();
         self.wanted.borrow_mut().clear();
+        self.fallbacks.borrow_mut().clear();
         self.used.set(0);
     }
 

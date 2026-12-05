@@ -27,7 +27,11 @@ yourself.
 - @mentions: type `@` to pick someone; mentions of you are highlighted
 - Typing indicators, unread markers, code blocks, clickable links, attachments as links,
   embed summaries
-- Fluxer-style Dark, Coal and Light themes, plus account and app settings
+- 11 themes (Dark, Coal, Light, Midnight, Ocean, Forest, Rose, Grape, Sunset, AMOLED,
+  Paper) plus your own accent colour, and account and app settings
+- Colour emojis everywhere, including the message box, in your choice of style:
+  Twemoji (default), FrankMoji, OpenMoji or Noto
+- Hand-drawn vector icons and smooth hover/fade animations (can be turned off)
 
 ### Why the RAM stays low
 
@@ -39,8 +43,7 @@ yourself.
 
 ### Not supported (yet)
 
-Voice/video, uploading files, reactions, emoji and image attachments, notifications, server
-settings and moderation tools. Use the official app or web client for those.
+Voice/video, reactions, notifications, server settings and moderation tools. Use the official app or web client for those.
 
 ## Download
 
@@ -79,3 +82,12 @@ Using third-party clients is at your own risk - check Fluxer's terms of service.
 ## License
 
 MIT
+
+## Emoji artwork credits
+
+Emoji images are downloaded while the app runs and are not included in this repository.
+
+- Twemoji: Twitter, Inc. and contributors, CC BY 4.0
+- FrankMoji (beta): Frank Rausch, CC BY-NC-ND 4.0, shown unmodified (images via Emojipedia)
+- OpenMoji: HfG Schwäbisch Gmünd and contributors, CC BY-SA 4.0
+- Noto Emoji: Google, Apache License 2.0

@@ -100,6 +100,26 @@ pub fn twemoji_code(seq: &str) -> String {
         .join("-")
 }
 
+/// (first char index, char count) of every emoji in `text`.
+pub fn emoji_spans(text: &str) -> Vec<(usize, usize)> {
+    if text.is_ascii() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match emoji_len(&chars, i) {
+            Some(n) => {
+                out.push((i, n));
+                i += n;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
 pub fn has_emoji(text: &str) -> bool {
     if text.is_ascii() {
         return false;
@@ -320,18 +340,19 @@ fn render_text(ui: &mut egui::Ui, rc: &RichCtx, text: &str, faded: bool) {
                             }
                         }
                     }
-                    Tok::Emoji { text, code } => match rc.images.unicode_emoji(&code) {
-                        Some(tex) => {
-                            ui.add(egui::Image::new((tex.id(), Vec2::splat(size))));
-                        }
-                        None => {
+                    Tok::Emoji { text, code: _ } => {
+                        if rc.images.enabled {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+                            crate::extras::paint_emoji(ui, rc.images, rect, &text);
+                        } else {
                             ui.label(
                                 RichText::new(text)
                                     .size(if only_emoji { 32.0 } else { 15.0 })
                                     .color(color),
                             );
                         }
-                    },
+                    }
                 }
             }
         });

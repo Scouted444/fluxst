@@ -9,17 +9,61 @@ pub enum ThemeChoice {
     Dark,
     Coal,
     Light,
+    Midnight,
+    Ocean,
+    Forest,
+    Rose,
+    Grape,
+    Sunset,
+    Amoled,
+    Paper,
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Coal, ThemeChoice::Light];
+    pub const ALL: [ThemeChoice; 11] = [
+        ThemeChoice::Dark,
+        ThemeChoice::Coal,
+        ThemeChoice::Light,
+        ThemeChoice::Midnight,
+        ThemeChoice::Ocean,
+        ThemeChoice::Forest,
+        ThemeChoice::Rose,
+        ThemeChoice::Grape,
+        ThemeChoice::Sunset,
+        ThemeChoice::Amoled,
+        ThemeChoice::Paper,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             ThemeChoice::Dark => "Dark",
             ThemeChoice::Coal => "Coal",
             ThemeChoice::Light => "Light",
+            ThemeChoice::Midnight => "Midnight",
+            ThemeChoice::Ocean => "Ocean",
+            ThemeChoice::Forest => "Forest",
+            ThemeChoice::Rose => "Rose",
+            ThemeChoice::Grape => "Grape",
+            ThemeChoice::Sunset => "Sunset",
+            ThemeChoice::Amoled => "AMOLED",
+            ThemeChoice::Paper => "Paper",
         }
     }
+}
+
+/// How a dark theme is built: surface hue/tint, how deep it goes, and its accent.
+struct DarkSpec {
+    hue: f32,
+    tint: f32,
+    depth: f32,
+    brand: (f32, f32, f32),
+    black: bool,
+}
+
+/// How a light theme is built.
+struct LightSpec {
+    hue: f32,
+    tint: f32,
+    brand: (f32, f32, f32),
 }
 
 #[derive(Clone, Copy)]
@@ -72,70 +116,148 @@ fn hsla(h: f32, s: f32, l: f32, a: f32, sat: f32) -> Color32 {
 }
 
 impl Palette {
-    pub fn new(choice: ThemeChoice, saturation: f32) -> Self {
+    pub fn new(choice: ThemeChoice, saturation: f32, accent: Option<[u8; 3]>) -> Self {
+        let dark = |hue, tint, depth, brand| DarkSpec {
+            hue,
+            tint,
+            depth,
+            brand,
+            black: false,
+        };
+        let mut pal = match choice {
+            ThemeChoice::Dark => {
+                Self::dark(dark(258.0, 10.0, 1.0, (242.0, 70.0, 55.0)), saturation)
+            }
+            ThemeChoice::Coal => {
+                Self::dark(dark(258.0, 10.0, 0.55, (242.0, 70.0, 55.0)), saturation)
+            }
+            ThemeChoice::Midnight => {
+                Self::dark(dark(222.0, 32.0, 0.85, (217.0, 91.0, 60.0)), saturation)
+            }
+            ThemeChoice::Ocean => {
+                Self::dark(dark(198.0, 36.0, 0.95, (189.0, 85.0, 45.0)), saturation)
+            }
+            ThemeChoice::Forest => {
+                Self::dark(dark(150.0, 20.0, 0.9, (145.0, 63.0, 42.0)), saturation)
+            }
+            ThemeChoice::Rose => {
+                Self::dark(dark(338.0, 20.0, 0.95, (340.0, 82.0, 60.0)), saturation)
+            }
+            ThemeChoice::Grape => {
+                Self::dark(dark(276.0, 28.0, 0.95, (270.0, 76.0, 63.0)), saturation)
+            }
+            ThemeChoice::Sunset => {
+                Self::dark(dark(16.0, 22.0, 0.95, (20.0, 90.0, 55.0)), saturation)
+            }
+            ThemeChoice::Amoled => Self::dark(
+                DarkSpec {
+                    hue: 258.0,
+                    tint: 6.0,
+                    depth: 0.42,
+                    brand: (242.0, 70.0, 58.0),
+                    black: true,
+                },
+                saturation,
+            ),
+            ThemeChoice::Light => Self::light(
+                LightSpec {
+                    hue: 220.0,
+                    tint: 10.0,
+                    brand: (242.0, 70.0, 55.0),
+                },
+                saturation,
+            ),
+            ThemeChoice::Paper => Self::light(
+                LightSpec {
+                    hue: 38.0,
+                    tint: 30.0,
+                    brand: (22.0, 75.0, 47.0),
+                },
+                saturation,
+            ),
+        };
+        if let Some([r, g, b]) = accent {
+            let c = Color32::from_rgb(r, g, b);
+            pal.brand = c;
+            pal.brand_light = lerp(c, Color32::WHITE, 0.55);
+        }
+        pal
+    }
+
+    fn dark(sp: DarkSpec, saturation: f32) -> Self {
         let sat = saturation.clamp(0.0, 1.0);
+        let h = sp.hue;
+        let t = sp.tint;
         let c = |h, s, l| hsla(h, s, l, 1.0, sat);
         let ca = |h, s, l, a| hsla(h, s, l, a, sat);
-        match choice {
-            ThemeChoice::Dark | ThemeChoice::Coal => {
-                let coal = choice == ThemeChoice::Coal;
-                // Coal is the near-black variant: same hues, deeper surfaces.
-                let d = |l: f32| if coal { (l * 0.55).max(0.0) } else { l };
-                Palette {
-                    light: false,
-                    bg_primary: c(258.0, 10.0, d(5.0)),
-                    bg_secondary: c(258.0, 10.0, d(10.59)),
-                    bg_secondary_alt: c(258.0, 10.0, d(14.15)),
-                    bg_tertiary: c(258.0, 10.0, d(17.16)),
-                    bg_textarea: c(258.0, 10.0, d(14.69)),
-                    bg_header: c(258.0, 10.0, d(19.25)),
-                    rail_item: c(258.0, 10.0, d(16.7)),
-                    hover: ca(258.0, 10.0, 100.0, 0.05),
-                    selected: ca(258.0, 10.0, 100.0, 0.10),
-                    border: ca(258.0, 10.0, 50.0, 0.2),
-                    code_bg: c(258.0, 10.0, d(13.4)),
-                    brand: c(242.0, 70.0, 55.0),
-                    brand_light: c(242.0, 100.0, 84.0),
-                    text_primary: c(258.0, 10.0, 96.0),
-                    text_secondary: c(258.0, 10.0, 90.36),
-                    text_chat: c(258.0, 10.0, 93.67),
-                    text_muted: c(258.0, 10.0, 70.4),
-                    text_faint: c(258.0, 10.0, 62.88),
-                    link: c(198.0, 92.0, 70.0),
-                    danger: c(0.0, 84.0, 60.0),
-                    success: c(152.0, 72.0, 40.0),
-                    warning: c(45.0, 93.0, 50.0),
-                    idle: c(45.0, 93.0, 50.0),
-                    dnd: c(0.0, 84.0, 60.0),
-                }
-            }
-            ThemeChoice::Light => Palette {
-                light: true,
-                bg_primary: c(220.0, 10.0, 98.5),
-                bg_secondary: c(220.0, 10.0, 92.84),
-                bg_secondary_alt: c(220.0, 10.0, 90.96),
-                bg_tertiary: c(220.0, 10.0, 88.2),
-                bg_textarea: c(220.0, 10.0, 95.68),
-                bg_header: c(220.0, 10.0, 86.18),
-                rail_item: c(220.0, 10.0, 87.53),
-                hover: ca(220.0, 10.0, 10.0, 0.05),
-                selected: ca(220.0, 10.0, 10.0, 0.10),
-                border: ca(220.0, 10.0, 40.0, 0.15),
-                code_bg: c(220.0, 10.0, 97.8),
-                brand: c(242.0, 70.0, 55.0),
-                brand_light: c(242.0, 100.0, 84.0),
-                text_primary: c(220.0, 10.0, 15.0),
-                text_secondary: c(220.0, 10.0, 33.78),
-                text_chat: c(220.0, 10.0, 20.99),
-                text_muted: c(220.0, 10.0, 47.76),
-                text_faint: c(220.0, 10.0, 53.12),
-                link: c(198.0, 92.0, 45.0),
-                danger: c(359.0, 70.0, 50.0),
-                success: c(152.0, 70.0, 40.0),
-                warning: c(45.0, 90.0, 45.0),
-                idle: c(45.0, 90.0, 45.0),
-                dnd: c(359.0, 70.0, 50.0),
+        let d = |l: f32| (l * sp.depth).max(0.0);
+        let (bh, bs, bl) = sp.brand;
+        Palette {
+            light: false,
+            bg_primary: if sp.black {
+                Color32::BLACK
+            } else {
+                c(h, t, d(5.0))
             },
+            bg_secondary: c(h, t, d(10.59)),
+            bg_secondary_alt: c(h, t, d(14.15)),
+            bg_tertiary: c(h, t, d(17.16)),
+            bg_textarea: c(h, t, d(14.69)),
+            bg_header: c(h, t, d(19.25)),
+            rail_item: c(h, t, d(16.7)),
+            hover: ca(h, t, 100.0, 0.05),
+            selected: ca(h, t, 100.0, 0.10),
+            border: ca(h, t, 50.0, 0.2),
+            code_bg: c(h, t, d(13.4)),
+            brand: c(bh, bs, bl),
+            brand_light: c(bh, 100.0, 84.0),
+            text_primary: c(h, t, 96.0),
+            text_secondary: c(h, t, 90.36),
+            text_chat: c(h, t, 93.67),
+            text_muted: c(h, t, 70.4),
+            text_faint: c(h, t, 62.88),
+            link: c(198.0, 92.0, 70.0),
+            danger: c(0.0, 84.0, 60.0),
+            success: c(152.0, 72.0, 40.0),
+            warning: c(45.0, 93.0, 50.0),
+            idle: c(45.0, 93.0, 50.0),
+            dnd: c(0.0, 84.0, 60.0),
+        }
+    }
+
+    fn light(sp: LightSpec, saturation: f32) -> Self {
+        let sat = saturation.clamp(0.0, 1.0);
+        let h = sp.hue;
+        let t = sp.tint;
+        let c = |h, s, l| hsla(h, s, l, 1.0, sat);
+        let ca = |h, s, l, a| hsla(h, s, l, a, sat);
+        let (bh, bs, bl) = sp.brand;
+        Palette {
+            light: true,
+            bg_primary: c(h, t, 98.5),
+            bg_secondary: c(h, t, 92.84),
+            bg_secondary_alt: c(h, t, 90.96),
+            bg_tertiary: c(h, t, 88.2),
+            bg_textarea: c(h, t, 95.68),
+            bg_header: c(h, t, 86.18),
+            rail_item: c(h, t, 87.53),
+            hover: ca(h, t, 10.0, 0.05),
+            selected: ca(h, t, 10.0, 0.10),
+            border: ca(h, t, 40.0, 0.15),
+            code_bg: c(h, t, 97.8),
+            brand: c(bh, bs, bl),
+            brand_light: c(bh, 100.0, 84.0),
+            text_primary: c(h, t, 15.0),
+            text_secondary: c(h, t, 33.78),
+            text_chat: c(h, t, 20.99),
+            text_muted: c(h, t, 47.76),
+            text_faint: c(h, t, 53.12),
+            link: c(198.0, 92.0, 45.0),
+            danger: c(359.0, 70.0, 50.0),
+            success: c(152.0, 70.0, 40.0),
+            warning: c(45.0, 90.0, 45.0),
+            idle: c(45.0, 90.0, 45.0),
+            dnd: c(359.0, 70.0, 50.0),
         }
     }
 
@@ -200,6 +322,18 @@ impl Palette {
         w.open = w.hovered;
         ctx.set_visuals(v);
     }
+}
+
+/// Blend two colours; `t` = 0 gives `a`, 1 gives `b`.
+pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        m(a.r(), b.r()),
+        m(a.g(), b.g()),
+        m(a.b(), b.b()),
+        m(a.a(), b.a()),
+    )
 }
 
 /// A filled brand-colored button, like Fluxer's primary buttons.

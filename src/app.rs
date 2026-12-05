@@ -75,6 +75,8 @@ pub struct App {
     lru: VecDeque<String>,
     unread: HashSet<String>,
     typing: HashMap<String, Vec<(String, String, Instant)>>,
+    /// messages that just arrived, for the fade-in
+    fresh: HashMap<String, Instant>,
     pub(crate) composer: String,
     reply_to: Option<(String, String)>,
     editing: Option<(String, String)>,
@@ -105,7 +107,7 @@ impl App {
         });
         let (cmd, ev) = net::spawn(cc.egui_ctx.clone());
         let cfg = Config::load();
-        let pal = Palette::new(cfg.prefs.theme, cfg.prefs.saturation);
+        let pal = Palette::new(cfg.prefs.theme, cfg.prefs.saturation, cfg.prefs.accent);
         let instance = if cfg.instance.is_empty() {
             "fluxer.app".to_string()
         } else {
@@ -137,6 +139,7 @@ impl App {
             lru: VecDeque::new(),
             unread: HashSet::new(),
             typing: HashMap::new(),
+            fresh: HashMap::new(),
             composer: String::new(),
             reply_to: None,
             editing: None,
@@ -183,10 +186,10 @@ impl App {
         let theme_changed = self
             .applied
             .as_ref()
-            .map(|a| a.theme != p.theme || a.saturation != p.saturation)
+            .map(|a| a.theme != p.theme || a.saturation != p.saturation || a.accent != p.accent)
             .unwrap_or(true);
         if theme_changed {
-            self.pal = Palette::new(p.theme, p.saturation);
+            self.pal = Palette::new(p.theme, p.saturation, p.accent);
             self.pal.apply(ctx);
         }
         let scale = p.ui_scale.clamp(0.7, 2.0);
@@ -690,6 +693,7 @@ impl App {
                         .insert(id, crate::presence::AppEntry { name, icon });
                 }
                 Ev::Rpc(e) => self.handle_rpc(e),
+                Ev::EmojiNames(names) => self.images.set_names(names),
                 Ev::AccountOk(msg) => {
                     let kind = self.st.busy.take();
                     self.st.sudo = None;
@@ -808,6 +812,7 @@ impl App {
     }
 
     fn add_message(&mut self, m: Message) {
+        self.fresh.insert(m.id.clone(), Instant::now());
         self.remember_user(&m.author);
         self.fonts.need(&m.content);
         self.fonts.need(m.author_name());
@@ -1297,6 +1302,7 @@ impl App {
                     prefs: &self.cfg.prefs,
                     pal: &p,
                     images: &self.images,
+                    fresh: &self.fresh,
                 };
                 egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
@@ -1568,7 +1574,7 @@ impl App {
                                                     &c.name,
                                                     false,
                                                     false,
-                                                    RowIcon::Text("🔊"),
+                                                    RowIcon::Glyph(crate::icons::Icon::Speaker),
                                                 )
                                                 .on_hover_text(
                                                     "Voice channels aren't supported in Fluxst yet",
@@ -1587,7 +1593,7 @@ impl App {
                                                 &c.name,
                                                 selected,
                                                 unread,
-                                                RowIcon::Text("#"),
+                                                RowIcon::Glyph(crate::icons::Icon::Hash),
                                             )
                                             .clicked()
                                             {
@@ -1686,11 +1692,14 @@ impl App {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let gear = ui.add(
-                            egui::Button::new(RichText::new("⚙").size(18.0).color(p.text_muted))
-                                .frame(false),
+                        let gear = crate::icons::button(
+                            ui,
+                            &p,
+                            crate::icons::Icon::Gear,
+                            18.0,
+                            "User Settings",
                         );
-                        if gear.on_hover_text("User Settings").clicked() {
+                        if gear.clicked() {
                             self.open_settings();
                         }
                     });
@@ -1734,12 +1743,14 @@ impl App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(RichText::new("✖").small())
-                                                    .frame(false),
-                                            )
-                                            .clicked()
+                                        if crate::icons::button(
+                                            ui,
+                                            &p,
+                                            crate::icons::Icon::Close,
+                                            10.0,
+                                            "Cancel reply",
+                                        )
+                                        .clicked()
                                         {
                                             self.reply_to = None;
                                         }
@@ -1895,14 +1906,13 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             // attach button on the left
-                            let attach = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("＋").size(18.0).color(p.text_muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Attach files (or drag them onto the window)");
+                            let attach = crate::icons::button(
+                                ui,
+                                &p,
+                                crate::icons::Icon::PlusCircle,
+                                22.0,
+                                "Attach files (or drag them onto the window)",
+                            );
                             if attach.clicked() {
                                 if let Some(paths) = rfd::FileDialog::new()
                                     .set_title("Attach files")
@@ -1912,43 +1922,42 @@ impl App {
                                 }
                             }
                             // send, emoji and GIF buttons on the right, text box fills the rest
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let has_text = !self.composer.trim().is_empty()
                                     || !self.ex.attachments.is_empty();
-                                let color = if has_text { p.brand } else { p.text_faint };
-                                let b = ui
-                                    .add_enabled(
-                                        has_text,
-                                        egui::Button::new(
-                                            RichText::new("➤").size(18.0).color(color),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Send");
-                                clicked_send = b.clicked();
-                                let emoji_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("☺").size(18.0).color(p.text_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Emoji");
+                                clicked_send = send_button(ui, &p, has_text).clicked();
+                                let emoji_btn = crate::icons::button_colored(
+                                    ui,
+                                    &p,
+                                    crate::icons::Icon::Smile,
+                                    22.0,
+                                    "Emoji",
+                                    if self.ex.emoji_open {
+                                        p.brand_light
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    p.text_primary,
+                                    true,
+                                );
                                 if emoji_btn.clicked() {
                                     self.ex.emoji_open = !self.ex.emoji_open;
                                     self.ex.gif_open = false;
                                 }
-                                let gif_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("GIF")
-                                                .small()
-                                                .strong()
-                                                .color(p.text_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Send a GIF");
+                                let gif_btn = crate::icons::button_colored(
+                                    ui,
+                                    &p,
+                                    crate::icons::Icon::Gif,
+                                    24.0,
+                                    "Send a GIF",
+                                    if self.ex.gif_open {
+                                        p.brand_light
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    p.text_primary,
+                                    true,
+                                );
                                 if gif_btn.clicked() {
                                     self.ex.gif_open = !self.ex.gif_open;
                                     self.ex.emoji_open = false;
@@ -1956,14 +1965,107 @@ impl App {
                                         self.ex.gif_search_now(&self.cmd);
                                     }
                                 }
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut self.composer)
-                                        .id(composer_id)
-                                        .frame(false)
-                                        .desired_rows(1)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text(hint),
-                                )
+                                // Emojis in the box are drawn as pictures: the layouter
+                                // makes their glyphs invisible and leaves room, and the
+                                // images are painted on top afterwards.
+                                let images_on = self.images.enabled;
+                                let font = egui::TextStyle::Body.resolve(ui.style());
+                                let text_color = p.text_chat;
+                                let mut layouter = |ui: &egui::Ui, text: &str, wrap: f32| {
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.wrap.max_width = wrap;
+                                    let normal = egui::TextFormat {
+                                        font_id: font.clone(),
+                                        color: text_color,
+                                        ..Default::default()
+                                    };
+                                    let spans = if images_on {
+                                        crate::rich::emoji_spans(text)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let bytes: Vec<usize> = text
+                                        .char_indices()
+                                        .map(|(b, _)| b)
+                                        .chain(std::iter::once(text.len()))
+                                        .collect();
+                                    let mut last = 0usize;
+                                    for (ci, n) in spans {
+                                        let (b0, b1) = (bytes[ci], bytes[ci + n]);
+                                        if b0 > last {
+                                            job.append(&text[last..b0], 0.0, normal.clone());
+                                        }
+                                        let seq = &text[b0..b1];
+                                        let natural: f32 = ui.fonts(|f| {
+                                            seq.chars().map(|c| f.glyph_width(&font, c)).sum()
+                                        });
+                                        let first =
+                                            seq.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                                        let hidden = egui::TextFormat {
+                                            color: Color32::TRANSPARENT,
+                                            ..normal.clone()
+                                        };
+                                        job.append(
+                                            &seq[..first],
+                                            0.0,
+                                            egui::TextFormat {
+                                                extra_letter_spacing: (COMPOSER_EMOJI - natural)
+                                                    .max(0.0),
+                                                ..hidden.clone()
+                                            },
+                                        );
+                                        if seq.len() > first {
+                                            job.append(&seq[first..], 0.0, hidden);
+                                        }
+                                        last = b1;
+                                    }
+                                    if last < text.len() {
+                                        job.append(&text[last..], 0.0, normal);
+                                    }
+                                    ui.fonts(|f| f.layout_job(job))
+                                };
+                                let out = egui::TextEdit::multiline(&mut self.composer)
+                                    .id(composer_id)
+                                    .frame(false)
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(hint)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                if images_on {
+                                    let galley = &out.galley;
+                                    for (ci, n) in crate::rich::emoji_spans(&self.composer) {
+                                        let a = galley.pos_from_cursor(
+                                            &galley.from_ccursor(egui::text::CCursor::new(ci)),
+                                        );
+                                        let b =
+                                            galley
+                                                .pos_from_cursor(&galley.from_ccursor(
+                                                    egui::text::CCursor::new(ci + n),
+                                                ));
+                                        let x1 = if (b.min.y - a.min.y).abs() < 1.0 {
+                                            b.min.x
+                                        } else {
+                                            a.min.x + COMPOSER_EMOJI
+                                        };
+                                        let cell = egui::Rect::from_min_max(
+                                            egui::pos2(a.min.x, a.min.y),
+                                            egui::pos2(x1, a.max.y),
+                                        )
+                                        .translate(out.galley_pos.to_vec2());
+                                        let size = (COMPOSER_EMOJI - 2.0).min(cell.height() + 2.0);
+                                        let r = egui::Rect::from_center_size(
+                                            cell.center(),
+                                            Vec2::splat(size),
+                                        );
+                                        if out.text_clip_rect.intersects(r) {
+                                            let seq: String =
+                                                self.composer.chars().skip(ci).take(n).collect();
+                                            crate::extras::paint_emoji(ui, &self.images, r, &seq);
+                                        }
+                                    }
+                                }
+                                out.response
                             })
                             .inner
                         })
@@ -2023,12 +2125,37 @@ impl App {
                     2 => format!("{} and {} are typing…", typers[0], typers[1]),
                     _ => "Several people are typing…".into(),
                 };
-                ui.label(
-                    RichText::new(typing_text)
-                        .small()
-                        .strong()
-                        .color(p.text_muted),
-                );
+                ui.horizontal(|ui| {
+                    if !typers.is_empty() {
+                        // three bouncing dots, like the official app
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 14.0), Sense::hover());
+                        let t = ui.input(|i| i.time) as f32;
+                        for i in 0..3 {
+                            let phase = t * 6.0 - i as f32 * 0.9;
+                            let bounce = if crate::anim::enabled() {
+                                phase.sin().max(0.0) * 3.0
+                            } else {
+                                0.0
+                            };
+                            let alpha = 0.5 + 0.5 * phase.sin().max(0.0);
+                            ui.painter().circle_filled(
+                                egui::pos2(
+                                    r.left() + 5.0 + i as f32 * 8.0,
+                                    r.center().y + 1.0 - bounce,
+                                ),
+                                2.6,
+                                p.text_primary.linear_multiply(alpha),
+                            );
+                        }
+                        ui.ctx().request_repaint_after(Duration::from_millis(30));
+                    }
+                    ui.label(
+                        RichText::new(typing_text)
+                            .small()
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                });
             });
     }
 }
@@ -2049,6 +2176,8 @@ impl eframe::App for App {
 
         self.images.enabled = self.cfg.prefs.show_pictures;
         self.images.animate = self.cfg.prefs.play_gifs;
+        self.images.emoji_style = self.cfg.prefs.emoji_style;
+        crate::anim::set_enabled(self.cfg.prefs.animations);
         self.images.time = ctx.input(|i| i.time);
         self.images.animating.set(false);
         self.fonts.enabled = self.cfg.prefs.extra_fonts;
@@ -2068,6 +2197,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
         // Download any images that were needed this frame.
+        if self.images.take_names_wanted() {
+            self.send(Cmd::FetchEmojiNames);
+        }
         for w in self.images.take_wanted() {
             self.send(Cmd::FetchImage {
                 key: w.key,
@@ -2077,6 +2209,8 @@ impl eframe::App for App {
             });
         }
 
+        self.fresh
+            .retain(|_, t| t.elapsed() < Duration::from_secs(1));
         let now = Instant::now();
         self.typing.retain(|_, l| {
             l.retain(|(_, _, t)| now.duration_since(*t) < TYPING_TIMEOUT);
@@ -2160,6 +2294,43 @@ pub(crate) fn paint_avatar(
     );
 }
 
+/// Width an emoji takes up in the message box.
+const COMPOSER_EMOJI: f32 = 20.0;
+
+/// The round send button: grey when there's nothing to send, then it fills with
+/// the accent colour and the arrow slides in.
+fn send_button(ui: &mut egui::Ui, p: &Palette, ready: bool) -> egui::Response {
+    let sense = if ready {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), sense);
+    let on = crate::anim::toggle(ui.ctx(), resp.id.with("ready"), ready, 0.2);
+    let h = crate::anim::hover(ui, resp.id, ready && resp.hovered());
+    let press = crate::anim::toggle(
+        ui.ctx(),
+        resp.id.with("press"),
+        ready && resp.is_pointer_button_down_on(),
+        0.08,
+    );
+    let rad = 13.0 + 2.0 * h - 2.0 * press;
+    let fill = crate::theme::lerp(p.bg_tertiary, p.brand, on);
+    ui.painter().circle_filled(rect.center(), rad, fill);
+    let fg = crate::theme::lerp(p.text_faint, Color32::WHITE, on);
+    let nudge = (1.0 - on) * -3.0 + h * 1.5;
+    crate::icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            rect.center() + Vec2::new(1.0 + nudge, 0.0),
+            Vec2::splat(15.0),
+        ),
+        crate::icons::Icon::Send,
+        fg,
+    );
+    resp.on_hover_text("Send")
+}
+
 fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32, tex: Option<&egui::TextureHandle>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint_avatar(ui, rect, id, name, tex);
@@ -2178,27 +2349,23 @@ fn rail_button(
     let size = 48.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = resp.hovered();
-    let rounding = if selected || hovered {
-        16.0
-    } else {
-        size / 2.0
+    let h = crate::anim::hover(ui, resp.id, hovered);
+    let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.18);
+    let active = h.max(sel);
+    // the circle eases into a rounded square, like the official client
+    let rounding = size / 2.0 - (size / 2.0 - 16.0) * active;
+    let accent = match color_id {
+        None => p.brand,
+        Some(id) => id_color(id),
     };
-    let fill = match (selected || hovered, color_id) {
-        (true, None) => p.brand,
-        (true, Some(id)) => id_color(id),
-        (false, _) => p.rail_item,
-    };
+    let fill = crate::theme::lerp(p.rail_item, accent, active);
     if let Some(tex) = icon {
         egui::Image::new((tex.id(), rect.size()))
             .rounding(rounding)
             .paint_at(ui, rect);
     } else {
         ui.painter().rect_filled(rect, rounding, fill);
-        let fg = if selected || hovered {
-            Color32::WHITE
-        } else {
-            p.text_secondary
-        };
+        let fg = crate::theme::lerp(p.text_secondary, Color32::WHITE, active);
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -2207,8 +2374,8 @@ fn rail_button(
             fg,
         );
     }
-    // left "pill" indicator like the official client
-    let pill_h = if selected {
+    // left "pill" indicator that grows and shrinks
+    let target = if selected {
         36.0
     } else if hovered {
         18.0
@@ -2217,7 +2384,8 @@ fn rail_button(
     } else {
         0.0
     };
-    if pill_h > 0.0 {
+    let pill_h = crate::anim::value(ui.ctx(), resp.id.with("pill"), target, 0.16);
+    if pill_h > 0.5 {
         let x = ui.max_rect().left();
         let pill = egui::Rect::from_center_size(
             egui::pos2(x + 2.0, rect.center().y),
@@ -2229,7 +2397,7 @@ fn rail_button(
 }
 
 enum RowIcon<'a> {
-    Text(&'a str),
+    Glyph(crate::icons::Icon),
     /// user id, avatar texture, optional second line (activity / custom status)
     Avatar(&'a str, Option<egui::TextureHandle>, Option<String>),
 }
@@ -2245,31 +2413,37 @@ fn nav_row(
 ) -> egui::Response {
     let height = match icon {
         RowIcon::Avatar(..) => 42.0,
-        RowIcon::Text(_) => 32.0,
+        RowIcon::Glyph(_) => 32.0,
     };
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let painter = ui.painter_at(rect);
-    if selected {
-        painter.rect_filled(rect, 6.0, p.selected);
-    } else if resp.hovered() {
-        painter.rect_filled(rect, 6.0, p.hover);
+    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+    let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.16);
+    if sel > 0.0 {
+        painter.rect_filled(rect, 6.0, p.selected.linear_multiply(sel));
     }
-    let color = if selected || unread || resp.hovered() {
+    if h > 0.0 && !selected {
+        painter.rect_filled(rect, 6.0, p.hover.linear_multiply(h));
+    }
+    let color = if selected || unread {
         p.text_primary
     } else {
-        p.text_muted
+        crate::theme::lerp(p.text_muted, p.text_primary, h)
     };
-    let mut x = rect.left() + 8.0;
+    // rows nudge right a touch on hover
+    let mut x = rect.left() + 8.0 + 2.0 * h;
     let mut subtitle: Option<String> = None;
     match icon {
-        RowIcon::Text(t) => {
-            painter.text(
-                egui::pos2(x + 8.0, rect.center().y),
-                Align2::CENTER_CENTER,
-                t,
-                FontId::proportional(18.0),
-                p.text_faint,
+        RowIcon::Glyph(ic) => {
+            crate::icons::paint(
+                &painter,
+                egui::Rect::from_center_size(
+                    egui::pos2(x + 8.0, rect.center().y),
+                    Vec2::splat(16.0),
+                ),
+                ic,
+                crate::theme::lerp(p.text_faint, p.text_muted, h.max(sel)),
             );
             x += 24.0;
         }
@@ -2431,6 +2605,7 @@ struct ListView<'a> {
     prefs: &'a Prefs,
     pal: &'a Palette,
     images: &'a Images,
+    fresh: &'a HashMap<String, Instant>,
 }
 
 fn message_list(
@@ -2472,7 +2647,20 @@ fn message_list(
     let gutter = if avatars { 56.0 } else { 0.0 };
 
     let mut prev: Option<&Message> = None;
+    let base_opacity = ui.opacity();
     for m in &entry.list {
+        // new messages slide up and fade in
+        let fade = v
+            .fresh
+            .get(&m.id)
+            .filter(|_| crate::anim::enabled())
+            .map(|t| crate::anim::ease(t.elapsed().as_secs_f32() / 0.35))
+            .unwrap_or(1.0);
+        if fade < 1.0 {
+            ui.ctx().request_repaint();
+            ui.add_space(10.0 * (1.0 - fade));
+        }
+        ui.set_opacity(base_opacity * fade);
         let grouped = prev
             .map(|q| {
                 q.author.id == m.author.id
@@ -2555,11 +2743,20 @@ fn message_list(
                     });
                 }
                 if let Some(r) = &m.reply {
-                    ui.label(
-                        RichText::new(format!("↪ @{}  {}", r.author, r.snippet))
-                            .small()
-                            .color(p.text_muted),
-                    );
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        crate::icons::paint(
+                            ui.painter(),
+                            ir,
+                            crate::icons::Icon::Reply,
+                            p.text_faint,
+                        );
+                        ui.label(
+                            RichText::new(format!("@{}  {}", r.author, r.snippet))
+                                .small()
+                                .color(p.text_muted),
+                        );
+                    });
                 }
                 if is_editing {
                     egui::Frame::none()
@@ -2619,11 +2816,27 @@ fn message_list(
                     if !shown {
                         let size = human_size(a.size);
                         let label = if size.is_empty() {
-                            format!("📎 {}", a.filename)
+                            a.filename.clone()
                         } else {
-                            format!("📎 {} ({size})", a.filename)
+                            format!("{} ({size})", a.filename)
                         };
-                        ui.hyperlink_to(label, &a.url);
+                        egui::Frame::none()
+                            .fill(p.bg_secondary_alt)
+                            .rounding(8.0)
+                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                    crate::icons::paint(
+                                        ui.painter(),
+                                        ir,
+                                        crate::icons::Icon::File,
+                                        p.brand_light,
+                                    );
+                                    ui.hyperlink_to(label, &a.url);
+                                });
+                            });
                     }
                 }
                 for e in &m.embeds {
@@ -2634,7 +2847,7 @@ fn message_list(
                         let img = e.image.as_ref().unwrap();
                         let link = e.url.clone().unwrap_or_else(|| img.url.clone());
                         if !media_block(ui, v.images, &img.url, &link, img.width, img.height, p) {
-                            ui.hyperlink_to("🖼 GIF", link);
+                            ui.hyperlink_to("GIF", link);
                         }
                         continue;
                     }
@@ -2726,6 +2939,7 @@ fn message_list(
             }
         });
     }
+    ui.set_opacity(base_opacity);
     ui.add_space(12.0);
     action
 }

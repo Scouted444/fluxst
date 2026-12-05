@@ -25,6 +25,46 @@ pub struct Prefs {
     pub max_messages: usize,
     pub max_channels: usize,
     pub show_status_bar: bool,
+    /// app accent colour override (None = the theme's own)
+    pub accent: Option<[u8; 3]>,
+    /// which artwork Unicode emojis are drawn with
+    pub emoji_style: EmojiStyle,
+    /// hover/fade/slide animations
+    pub animations: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EmojiStyle {
+    #[default]
+    Twemoji,
+    FrankMoji,
+    OpenMoji,
+    Noto,
+}
+
+impl EmojiStyle {
+    pub const ALL: [EmojiStyle; 4] = [
+        EmojiStyle::Twemoji,
+        EmojiStyle::FrankMoji,
+        EmojiStyle::OpenMoji,
+        EmojiStyle::Noto,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            EmojiStyle::Twemoji => "Twemoji",
+            EmojiStyle::FrankMoji => "FrankMoji",
+            EmojiStyle::OpenMoji => "OpenMoji",
+            EmojiStyle::Noto => "Noto",
+        }
+    }
+    pub fn credit(self) -> &'static str {
+        match self {
+            EmojiStyle::Twemoji => "Twemoji by Twitter and contributors, CC BY 4.0. Served by your Fluxer instance, same as the official app.",
+            EmojiStyle::FrankMoji => "FrankMoji (beta) by Frank Rausch, CC BY-NC-ND 4.0, shown unmodified. Images load from Emojipedia; anything missing falls back to Twemoji.",
+            EmojiStyle::OpenMoji => "OpenMoji by HfG Schwäbisch Gmünd and contributors, CC BY-SA 4.0. Missing ones fall back to Twemoji.",
+            EmojiStyle::Noto => "Noto Emoji by Google, Apache 2.0. Missing ones fall back to Twemoji.",
+        }
+    }
 }
 
 impl Default for Prefs {
@@ -47,6 +87,9 @@ impl Default for Prefs {
             max_messages: 300,
             max_channels: 12,
             show_status_bar: true,
+            accent: None,
+            emoji_style: EmojiStyle::Twemoji,
+            animations: true,
         }
     }
 }

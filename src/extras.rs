@@ -59,6 +59,7 @@ pub struct Extras {
     pub invite_link: Option<String>,
     pub invite_busy: bool,
     pub new_channel: Option<String>,
+    pub server_menu: bool,
 }
 
 impl Extras {
@@ -110,19 +111,42 @@ pub fn emoji_suggestions(q: &str, custom: &[CustomEmoji]) -> Vec<Suggest> {
     out
 }
 
-/// Draw a Unicode emoji in colour if its image is loaded, else as a text glyph.
+/// Draw a Unicode emoji in colour in the chosen style. While its image is
+/// still downloading a soft placeholder pulses in its place.
 pub fn paint_emoji(ui: &egui::Ui, images: &Images, rect: egui::Rect, glyph: &str) {
-    match images.unicode_emoji(&crate::rich::twemoji_code(glyph)) {
-        Some(tex) => {
+    paint_emoji_styled(ui, images, rect, glyph, images.emoji_style)
+}
+
+pub fn paint_emoji_styled(
+    ui: &egui::Ui,
+    images: &Images,
+    rect: egui::Rect,
+    glyph: &str,
+    style: crate::config::EmojiStyle,
+) {
+    match images.emoji_look(glyph, style) {
+        crate::images::EmojiLook::Ready(tex) => {
             egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect);
         }
-        None => {
+        crate::images::EmojiLook::Loading => {
+            let t = ui.input(|i| i.time) as f32;
+            let pulse = 0.5 + 0.5 * (t * 4.0 + rect.left() * 0.05).sin();
+            let alpha = (24.0 + 30.0 * pulse) as u8;
+            ui.painter().circle_filled(
+                rect.center(),
+                rect.width().min(rect.height()) * 0.38,
+                Color32::from_white_alpha(alpha),
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        crate::images::EmojiLook::Missing => {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 glyph,
                 FontId::proportional(rect.height() * 0.8),
-                Color32::WHITE,
+                ui.visuals().text_color(),
             );
         }
     }
@@ -232,10 +256,22 @@ impl App {
                     .inner_margin(Margin::symmetric(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("📎 {name}")).color(p.text_primary));
-                            if ui
-                                .add(egui::Button::new(RichText::new("✖").small()).frame(false))
-                                .clicked()
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            crate::icons::paint(
+                                ui.painter(),
+                                r,
+                                crate::icons::Icon::File,
+                                p.text_muted,
+                            );
+                            ui.label(RichText::new(name).color(p.text_primary));
+                            if crate::icons::button(
+                                ui,
+                                &p,
+                                crate::icons::Icon::Close,
+                                10.0,
+                                "Remove",
+                            )
+                            .clicked()
                             {
                                 remove = Some(i);
                             }
@@ -382,8 +418,26 @@ impl App {
                         {
                             self.ex.emoji_tab = 99;
                         }
+                        const TAB_ICONS: [&str; 8] =
+                            ["😀", "👋", "🐶", "🍔", "⚽", "🚗", "💡", "❤\u{fe0f}"];
                         for (i, name) in CATEGORIES.iter().enumerate() {
-                            if ui.selectable_label(self.ex.emoji_tab == i, *name).clicked() {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                            let on = self.ex.emoji_tab == i;
+                            let g = crate::anim::hover(ui, resp.id, resp.hovered() || on);
+                            if g > 0.0 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    6.0,
+                                    if on {
+                                        p.selected
+                                    } else {
+                                        p.hover.linear_multiply(1.8 * g)
+                                    },
+                                );
+                            }
+                            paint_emoji(ui, &self.images, rect.shrink(6.0 - 2.0 * g), TAB_ICONS[i]);
+                            if resp.on_hover_text(*name).clicked() {
                                 self.ex.emoji_tab = i;
                             }
                         }
@@ -405,10 +459,15 @@ impl App {
                                     .filter(|e| !searching || e.name.to_lowercase().contains(&q))
                                 {
                                     let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(rect, 6.0, p.hover);
+                                    let g = crate::anim::hover(ui, resp.id, resp.hovered());
+                                    if g > 0.0 {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            p.hover.linear_multiply(1.8 * g),
+                                        );
                                     }
-                                    let inner = rect.shrink(4.0);
+                                    let inner = rect.shrink(4.0 - 2.5 * g);
                                     if let Some(tex) = self.images.custom_emoji(&e.id, e.animated) {
                                         egui::Image::new((tex.id(), inner.size()))
                                             .paint_at(ui, inner);
@@ -430,10 +489,20 @@ impl App {
                                         continue;
                                     }
                                     let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(rect, 6.0, p.hover);
+                                    let g = crate::anim::hover(ui, resp.id, resp.hovered());
+                                    if g > 0.0 {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            p.hover.linear_multiply(1.8 * g),
+                                        );
                                     }
-                                    paint_emoji(ui, &self.images, rect.shrink(5.0), glyph);
+                                    paint_emoji(
+                                        ui,
+                                        &self.images,
+                                        rect.shrink(5.0 - 3.0 * g),
+                                        glyph,
+                                    );
                                     if resp.on_hover_text(format!(":{code}:")).clicked() {
                                         insert = Some(glyph.to_string());
                                     }
@@ -769,25 +838,68 @@ impl App {
 
     /// Small header button row for the channel sidebar.
     pub(crate) fn sidebar_header_actions(&mut self, ui: &mut egui::Ui) {
+        use crate::icons::{self, Icon};
         let p = self.pal;
-        let plus = |ui: &mut egui::Ui, tip: &str| {
-            ui.add(
-                egui::Button::new(RichText::new("＋").size(16.0).color(p.text_muted)).frame(false),
-            )
-            .on_hover_text(tip)
-            .clicked()
-        };
         match self.selected_guild.clone() {
             None => {
-                if plus(ui, "New DM or group chat") {
+                if icons::button(ui, &p, Icon::Plus, 16.0, "New DM or group chat").clicked() {
                     self.ex.new_group = Some(NewGroup::default());
                     self.ex.friends = None;
                     self.send(Cmd::FetchFriends);
                 }
             }
             Some(_) => {
-                ui.menu_button(RichText::new("⌄").size(16.0).color(p.text_muted), |ui| {
-                    if ui.button("Invite People").clicked() {
+                let open = self.ex.server_menu;
+                let spin =
+                    crate::anim::toggle(ui.ctx(), egui::Id::new("server_menu_chev"), open, 0.15);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                let h = crate::anim::hover(ui, resp.id, resp.hovered() || open);
+                if h > 0.0 {
+                    ui.painter()
+                        .rect_filled(rect, 6.0, p.hover.linear_multiply(1.6 * h));
+                }
+                // the chevron flips when the menu is open
+                let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+                let shift = Vec2::new(0.0, (spin - 0.5) * -2.0);
+                if spin > 0.5 {
+                    icons::paint(
+                        ui.painter(),
+                        r.translate(shift),
+                        Icon::Close,
+                        p.text_primary,
+                    );
+                } else {
+                    icons::paint(
+                        ui.painter(),
+                        r.translate(shift),
+                        Icon::ChevronDown,
+                        crate::theme::lerp(p.text_muted, p.text_primary, h),
+                    );
+                }
+                let resp = resp.on_hover_text("Server menu");
+                if resp.clicked() {
+                    self.ex.server_menu = !open;
+                }
+                if self.ex.server_menu {
+                    let mut invite = false;
+                    let mut channel = false;
+                    let area = egui::Area::new(egui::Id::new("fluxst_server_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(rect.left_bottom() + Vec2::new(-170.0, 6.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(p.bg_secondary_alt)
+                                .rounding(Rounding::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(190.0);
+                                    invite = icons::menu_item(ui, &p, Icon::Users, "Invite People")
+                                        .clicked();
+                                    channel =
+                                        icons::menu_item(ui, &p, Icon::Hash, "Create Channel")
+                                            .clicked();
+                                });
+                        });
+                    if invite {
                         let target = self
                             .selected_channel
                             .clone()
@@ -797,13 +909,14 @@ impl App {
                             self.ex.invite_busy = true;
                             self.send(Cmd::CreateInvite { channel_id });
                         }
-                        ui.close_menu();
                     }
-                    if ui.button("Create Channel").clicked() {
+                    if channel {
                         self.ex.new_channel = Some(String::new());
-                        ui.close_menu();
                     }
-                });
+                    if invite || channel || (area.response.clicked_elsewhere() && !resp.clicked()) {
+                        self.ex.server_menu = false;
+                    }
+                }
             }
         }
     }
@@ -813,17 +926,26 @@ impl App {
 pub fn rail_plus(ui: &mut egui::Ui, p: &Palette) -> bool {
     let size = 48.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = resp.hovered();
-    let fill = if hovered { p.success } else { p.rail_item };
-    let rounding = if hovered { 16.0 } else { size / 2.0 };
+    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+    let fill = crate::theme::lerp(p.rail_item, p.success, h);
+    let rounding = size / 2.0 - (size / 2.0 - 16.0) * h;
     ui.painter()
         .rect_filled(rect, Rounding::same(rounding), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "+",
-        FontId::proportional(24.0),
-        if hovered { Color32::WHITE } else { p.success },
-    );
+    // the plus turns a quarter as you hover
+    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+    let a = h * std::f32::consts::FRAC_PI_2;
+    let (s, c) = a.sin_cos();
+    let color = crate::theme::lerp(p.success, Color32::WHITE, h);
+    let stroke = egui::Stroke::new(2.4, color);
+    let half = r.width() / 2.0;
+    for (dx, dy) in [(c * half, s * half), (-s * half, c * half)] {
+        ui.painter().line_segment(
+            [
+                r.center() + Vec2::new(dx, dy),
+                r.center() - Vec2::new(dx, dy),
+            ],
+            stroke,
+        );
+    }
     resp.on_hover_text("Add a Server").clicked()
 }

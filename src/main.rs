@@ -1,6 +1,7 @@
 // No console window on Windows release builds
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod captcha;
 mod config;
@@ -8,6 +9,7 @@ mod decode;
 mod emoji_data;
 mod extras;
 mod fonts;
+mod icons;
 mod images;
 mod model;
 mod net;

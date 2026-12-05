@@ -348,8 +348,7 @@ impl App {
                         ui.label(RichText::new(format!("@{}", user.username)).color(p.text_muted));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("✖").small()).frame(false))
+                        if crate::icons::button(ui, &p, crate::icons::Icon::Close, 10.0, "Close")
                             .clicked()
                         {
                             open = false;

@@ -110,6 +110,8 @@ pub enum Cmd {
     StartRpc,
     /// Look up a game's name and icon from its Discord application ID.
     ResolveApp(String),
+    /// download (or read the cached) emoji name list, for FrankMoji/OpenMoji file names
+    FetchEmojiNames,
     /// Set (or clear with null) your custom status.
     SetCustomStatus(Value),
     Logout,
@@ -263,6 +265,7 @@ pub enum Ev {
         icon: Option<String>,
     },
     Rpc(crate::rpc::RpcEvent),
+    EmojiNames(crate::images::EmojiNames),
     GuildUpsert {
         guild: Guild,
         users: Vec<User>,
@@ -766,6 +769,12 @@ fn handle_cmd(
                 });
             });
         }
+        Cmd::FetchEmojiNames => {
+            let (http, out) = (http.clone(), out.clone());
+            tokio::spawn(async move {
+                out.send(Ev::EmojiNames(emoji_names(&http).await));
+            });
+        }
         Cmd::Logout => {
             if let Some(s) = session.take() {
                 let _ = s.stop.send(true);
@@ -1094,6 +1103,79 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
 }
 
 // ---------------------------------------------------------------- images
+
+fn emoji_names_cache() -> Option<std::path::PathBuf> {
+    Some(dirs::cache_dir()?.join("fluxst").join("emoji-names.json"))
+}
+
+/// Emoji names used to build FrankMoji (Emojipedia) and OpenMoji file names.
+/// Downloaded once, then read from the cache folder.
+async fn emoji_names(http: &Client) -> crate::images::EmojiNames {
+    let cache = emoji_names_cache();
+    if let Some(path) = &cache {
+        if let Ok(text) = tokio::fs::read_to_string(path).await {
+            if let Ok(map) = serde_json::from_str::<crate::images::EmojiNames>(&text) {
+                if !map.is_empty() {
+                    return map;
+                }
+            }
+        }
+    }
+    let url = "https://cdn.jsdelivr.net/npm/unicode-emoji-json@latest/data-by-emoji.json";
+    let v: Value = match http.get(url).send().await {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let mut map = crate::images::EmojiNames::new();
+    if let Some(obj) = v.as_object() {
+        for (emoji, info) in obj {
+            let Some(name) = info.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let bare: String = emoji.chars().filter(|c| *c != '\u{FE0F}').collect();
+            let codes = emoji
+                .chars()
+                .map(|c| format!("{:x}", c as u32))
+                .collect::<Vec<_>>()
+                .join("-");
+            map.insert(bare, (codes, emojipedia_slug(name)));
+        }
+    }
+    if !map.is_empty() {
+        if let Some(path) = &cache {
+            if let Some(dir) = path.parent() {
+                let _ = tokio::fs::create_dir_all(dir).await;
+            }
+            if let Ok(text) = serde_json::to_string(&map) {
+                let _ = tokio::fs::write(path, text).await;
+            }
+        }
+    }
+    map
+}
+
+/// "man’s shoe" -> "mans-shoe", "flag: Japan" -> "flag-japan", like Emojipedia's URLs.
+fn emojipedia_slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        let c = match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if (c == ' ' || c == '-' || c == '_') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
 
 async fn fetch_image(
     http: Client,
