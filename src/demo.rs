@@ -1,0 +1,292 @@
+//! Demo mode: fills the app with made-up servers and messages so the UI can be
+//! looked at without an account. With FLUXST_SHOT=<folder> it also walks through
+//! a few screens, saves a screenshot of each, and quits (used by CI).
+//!
+//!   FLUXST_DEMO=1 fluxst
+//!   FLUXST_DEMO=1 FLUXST_SHOT=shots fluxst
+
+use super::*;
+use serde_json::json;
+use std::path::PathBuf;
+
+pub(crate) struct Demo {
+    shot_dir: Option<PathBuf>,
+    scene: usize,
+    scene_started: Option<f64>,
+    requested: bool,
+}
+
+const ME: &str = "100";
+const SCENES: [&str; 7] = [
+    "chat-dark",
+    "emoji-picker",
+    "settings-appearance",
+    "chat-light",
+    "chat-midnight",
+    "server-menu",
+    "login",
+];
+
+pub(crate) fn from_env() -> Option<Demo> {
+    std::env::var_os("FLUXST_DEMO")?;
+    Some(Demo {
+        shot_dir: std::env::var_os("FLUXST_SHOT").map(PathBuf::from),
+        scene: 0,
+        scene_started: None,
+        requested: false,
+    })
+}
+
+fn user(id: &str, username: &str, display: &str) -> serde_json::Value {
+    json!({"id": id, "username": username, "global_name": display})
+}
+
+fn ts(min_ago: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(min_ago)).to_rfc3339()
+}
+
+impl App {
+    /// Load the made-up data.
+    pub(crate) fn demo_load(&mut self) {
+        let me = parse_user(&user(ME, "scout", "Scout"));
+        let people = [
+            ("101", "mira", "Mira"),
+            ("102", "jaxon", "Jaxon"),
+            ("103", "pixel", "Pixel"),
+            ("104", "nova", "Nova"),
+            ("105", "theo", "Theo"),
+        ];
+        let users: Vec<User> = people
+            .iter()
+            .map(|(id, u, d)| parse_user(&user(id, u, d)))
+            .collect();
+        let guild = |id: &str, name: &str, channels: serde_json::Value| {
+            parse_guild(&json!({"id": id, "name": name, "channels": channels}))
+                .map(|(g, _)| g)
+                .unwrap()
+        };
+        let guilds = vec![
+            guild(
+                "200",
+                "Fluxst Lounge",
+                json!([
+                    {"id": "300", "type": 4, "name": "Text Channels", "position": 0},
+                    {"id": "301", "type": 0, "name": "general", "parent_id": "300", "position": 0},
+                    {"id": "302", "type": 0, "name": "showcase", "parent_id": "300", "position": 1},
+                    {"id": "303", "type": 0, "name": "memes", "parent_id": "300", "position": 2},
+                    {"id": "304", "type": 0, "name": "help", "parent_id": "300", "position": 3},
+                    {"id": "310", "type": 4, "name": "Voice", "position": 1},
+                    {"id": "311", "type": 2, "name": "Hangout", "parent_id": "310", "position": 0},
+                    {"id": "312", "type": 2, "name": "Gaming", "parent_id": "310", "position": 1},
+                ]),
+            ),
+            guild(
+                "201",
+                "Pixel Art Club",
+                json!([{"id": "320", "type": 0, "name": "chat"}]),
+            ),
+            guild(
+                "202",
+                "Rust Devs",
+                json!([{"id": "330", "type": 0, "name": "general"}]),
+            ),
+            guild(
+                "203",
+                "Night Owls",
+                json!([{"id": "340", "type": 0, "name": "lobby"}]),
+            ),
+        ];
+        let dms = vec![
+            parse_channel(
+                &json!({"id": "400", "type": 1, "recipients": [user("101", "mira", "Mira")]}),
+                None,
+            )
+            .unwrap(),
+            parse_channel(
+                &json!({"id": "401", "type": 3, "name": "weekend plans",
+                    "recipients": [user("102", "jaxon", "Jaxon"), user("104", "nova", "Nova")]}),
+                None,
+            )
+            .unwrap(),
+        ];
+        let presences = vec![
+            (
+                "101".to_string(),
+                Some("online".to_string()),
+                Some("drawing frogs".to_string()),
+            ),
+            ("102".to_string(), Some("idle".to_string()), None),
+            ("103".to_string(), Some("dnd".to_string()), None),
+            ("104".to_string(), Some("online".to_string()), None),
+        ];
+        self.selected_guild = Some("200".into());
+        self.selected_channel = Some("301".into());
+        self.injected.push_back(Ev::Ready {
+            me,
+            guilds,
+            dms,
+            users,
+            status: Some("online".into()),
+            custom_status: serde_json::Value::Null,
+            presences,
+        });
+
+        let msg = |id: &str, author: (&str, &str, &str), min: i64, content: &str| {
+            json!({"id": id, "channel_id": "301", "author": user(author.0, author.1, author.2),
+                "timestamp": ts(min), "content": content})
+        };
+        let mira = ("101", "mira", "Mira");
+        let jax = ("102", "jaxon", "Jaxon");
+        let pixel = ("103", "pixel", "Pixel");
+        let me_a = (ME, "scout", "Scout");
+        let mut list = vec![
+            msg("500", jax, 95, "morning everyone ☀\u{fe0f}"),
+            msg("501", mira, 93, "Morning! Finally got the new build running, it idles at like 40 MB 🤯"),
+            msg("502", mira, 93, "the old client was eating 600+ on my laptop lol"),
+            msg("503", pixel, 60, "ok who broke the build 👀"),
+            msg("504", me_a, 58, "not me this time, CI is green ✅"),
+            msg(
+                "505",
+                pixel,
+                40,
+                "here's the snippet that was failing:\n```rust\nfn main() {\n    println!(\"hello fluxer\");\n}\n```",
+            ),
+            msg("506", jax, 12, "🎉🎉🎉"),
+            msg("507", mira, 6, "<@100> are you joining voice tonight? check https://fluxer.app for the event"),
+        ];
+        list.push(json!({"id": "508", "channel_id": "301", "author": user("104", "nova", "Nova"),
+            "timestamp": ts(3), "content": "yes!! I'll bring snacks 🍿",
+            "referenced_message": {"author": user("101", "mira", "Mira"), "content": "are you joining voice tonight?"}}));
+        list.push(json!({"id": "509", "channel_id": "301", "author": user("103", "pixel", "Pixel"),
+            "timestamp": ts(2), "content": "release notes attached",
+            "attachments": [{"filename": "fluxst-0.6.0-notes.pdf", "url": "https://example.com/notes.pdf", "size": 48213}]}));
+        list.push(json!({"id": "510", "channel_id": "301", "author": user("105", "theo", "Theo"),
+            "timestamp": ts(1), "content": "",
+            "attachments": [{"filename": "sunset.jpg", "url": "https://picsum.photos/id/1015/640/400.jpg",
+                "content_type": "image/jpeg", "size": 120000, "width": 640, "height": 400}]}));
+        let messages: Vec<Message> = list.iter().filter_map(parse_message).collect();
+        self.injected.push_back(Ev::History {
+            channel_id: "301".into(),
+            messages,
+            older: false,
+            reached_start: true,
+        });
+        let dm = |id: &str, author: (&str, &str, &str), min: i64, content: &str| {
+            json!({"id": id, "channel_id": "400", "author": user(author.0, author.1, author.2),
+                "timestamp": ts(min), "content": content})
+        };
+        let dm_list = [
+            dm("600", mira, 30, "did you see the new themes?"),
+            dm("601", me_a, 29, "yeah midnight is my favourite 🌙"),
+            dm("602", mira, 28, "ocean for me 🌊🐠"),
+            dm(
+                "603",
+                mira,
+                28,
+                "also the send button animation is so smooth",
+            ),
+            dm("604", me_a, 2, "haha thanks 😄"),
+        ];
+        self.injected.push_back(Ev::History {
+            channel_id: "400".into(),
+            messages: dm_list.iter().filter_map(parse_message).collect(),
+            older: false,
+            reached_start: true,
+        });
+        self.unread.insert("303".into());
+        self.unread.insert("202".into());
+        self.screen = Screen::Main;
+        self.busy = None;
+        self.composer = "sounds good 😂🔥 see you at 8".into();
+    }
+
+    /// Runs every frame in demo mode: keeps things lively and takes screenshots.
+    pub(crate) fn demo_tick(&mut self, ctx: &egui::Context) {
+        // someone is always typing
+        self.typing.insert(
+            "301".into(),
+            vec![("101".into(), "Mira".into(), Instant::now())],
+        );
+        let Some(mut d) = self.demo.take() else {
+            return;
+        };
+        let Some(dir) = d.shot_dir.clone() else {
+            self.demo = Some(d);
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        if d.scene_started.is_none() {
+            if d.scene == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1280.0, 800.0)));
+            }
+            self.demo_scene(SCENES[d.scene]);
+            d.scene_started = Some(now);
+        }
+        // wait for images to arrive, then ask for a screenshot
+        if !d.requested && now - d.scene_started.unwrap_or(now) > 4.0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            d.requested = true;
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{}-{}.png", d.scene + 1, SCENES[d.scene]));
+            let [w, h] = image.size;
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for c in &image.pixels {
+                rgba.extend_from_slice(&c.to_srgba_unmultiplied());
+            }
+            if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                let _ = img.save(&path);
+            }
+            d.scene += 1;
+            d.scene_started = None;
+            d.requested = false;
+            if d.scene >= SCENES.len() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if d.scene < SCENES.len() {
+            self.demo = Some(d);
+        }
+        ctx.request_repaint();
+    }
+
+    fn demo_scene(&mut self, name: &str) {
+        use crate::theme::ThemeChoice;
+        self.ex.emoji_open = false;
+        self.ex.server_menu = false;
+        self.settings_open = false;
+        self.screen = Screen::Main;
+        match name {
+            "chat-dark" => self.cfg.prefs.theme = ThemeChoice::Dark,
+            "emoji-picker" => self.ex.emoji_open = true,
+            "settings-appearance" => {
+                self.settings_open = true;
+                self.st.page = crate::settings::Page::Appearance;
+            }
+            "chat-light" => {
+                self.cfg.prefs.theme = ThemeChoice::Light;
+                self.composer.clear();
+            }
+            "chat-midnight" => {
+                self.cfg.prefs.theme = ThemeChoice::Midnight;
+                self.selected_guild = None;
+                self.selected_channel = Some("400".into());
+            }
+            "server-menu" => {
+                self.cfg.prefs.theme = ThemeChoice::Dark;
+                self.selected_guild = Some("200".into());
+                self.selected_channel = Some("301".into());
+                self.ex.server_menu = true;
+            }
+            "login" => self.screen = Screen::Login,
+            _ => {}
+        }
+    }
+}

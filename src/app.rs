@@ -17,6 +17,9 @@ use tokio::sync::mpsc::UnboundedSender;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(9);
 
 #[derive(PartialEq)]
+#[path = "demo.rs"]
+mod demo;
+
 pub(crate) enum Screen {
     Login,
     Mfa,
@@ -97,6 +100,10 @@ pub struct App {
     // settings
     pub(crate) settings_open: bool,
     pub(crate) st: SettingsState,
+
+    /// events made up locally (demo mode)
+    injected: VecDeque<Ev>,
+    demo: Option<demo::Demo>,
 }
 
 impl App {
@@ -159,8 +166,14 @@ impl App {
             invite_base: String::new(),
             pr: Default::default(),
             cfg,
+            injected: VecDeque::new(),
+            demo: demo::from_env(),
         };
         app.apply_prefs(&cc.egui_ctx);
+        if app.demo.is_some() {
+            app.demo_load();
+            return app;
+        }
         if let Some(token) = app.cfg.token.clone() {
             app.busy = Some("Signing you back in…".into());
             app.send(Cmd::TokenLogin {
@@ -372,7 +385,11 @@ impl App {
     // ------------------------------------------------------------ events
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.ev.try_recv() {
+        while let Some(ev) = self
+            .injected
+            .pop_front()
+            .or_else(|| self.ev.try_recv().ok())
+        {
             match ev {
                 Ev::LoginBusy(msg) => {
                     self.busy = Some(msg);
@@ -2162,6 +2179,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.demo.is_some() {
+            self.demo_tick(ctx);
+        }
         self.handle_events(ctx);
         self.apply_prefs(ctx);
 

@@ -65,6 +65,28 @@ jobs:
           git commit -m "Compiler errors for ${GITHUB_SHA}"
           git push -f origin ci-logs
 
+      # Run the app in demo mode on a virtual screen and save screenshots of a few
+      # screens to the "ci-shots" branch, so the UI can be checked without a desktop.
+      - name: Screenshots
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        continue-on-error: true
+        shell: bash
+        run: |
+          sudo apt-get install -y xvfb libgl1-mesa-dri libegl1 > /dev/null
+          export LIBGL_ALWAYS_SOFTWARE=1 FLUXST_DEMO=1 FLUXST_SHOT=/tmp/shots
+          timeout 120 xvfb-run -a -s "-screen 0 1400x900x24" ./target/release/fluxst || true
+          ls -la /tmp/shots || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-shots
+          git rm -rf --cached . > /dev/null
+          rm -rf shots && mkdir shots && cp /tmp/shots/*.png shots/ 2>/dev/null || true
+          echo "${GITHUB_SHA}" > shots/commit.txt
+          git add shots
+          git commit -m "Screenshots for ${GITHUB_SHA}"
+          git push -f origin ci-shots
+          git checkout -f "${GITHUB_SHA}"
+
       - name: Package
         shell: bash
         run: |
