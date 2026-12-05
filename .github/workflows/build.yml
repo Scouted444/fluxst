@@ -41,6 +41,8 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           cargo build --release 2>&1 | tee build.log
@@ -51,7 +53,9 @@ jobs:
         if: failure() && runner.os == 'Linux'
         shell: bash
         run: |
-          grep -E -A14 "^error" build.log | head -600 > /tmp/ci-errors.txt || true
+          sed -e 's/\x1b\[[0-9;]*m//g' build.log > /tmp/plain.log
+          grep -E -A14 "^error" /tmp/plain.log | head -600 > /tmp/ci-errors.txt || true
+          if [ ! -s /tmp/ci-errors.txt ]; then tail -n 200 /tmp/plain.log > /tmp/ci-errors.txt; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --orphan ci-logs
