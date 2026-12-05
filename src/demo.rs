@@ -187,6 +187,20 @@ impl App {
         list[3]["content"] = json!("ok who broke the **build** 👀 _again_ ||it was me||");
         list[4]["content"] =
             json!("not me this time, `cargo build` is green ✅\n> the best kind of green");
+        {
+            use base64::Engine;
+            let wf: Vec<u8> = (0..96)
+                .map(|i| {
+                    let x = i as f32 / 6.0;
+                    (90.0 + 120.0 * (x.sin() * (x * 0.37).cos()).abs()) as u8
+                })
+                .collect();
+            list.push(json!({"id": "511", "channel_id": "301", "author": user("102", "jaxon", "Jaxon"),
+                "timestamp": ts(0), "content": "", "flags": 8192,
+                "attachments": [{"filename": "voice-message.ogg", "url": "https://example.com/voice.ogg",
+                    "content_type": "audio/ogg", "size": 40000, "duration": 12,
+                    "waveform": base64::engine::general_purpose::STANDARD.encode(wf)}]}));
+        }
         let messages: Vec<Message> = list.iter().filter_map(parse_message).collect();
         self.injected.push_back(Ev::History {
             channel_id: "301".into(),
@@ -288,8 +302,17 @@ impl App {
         self.switcher = None;
         self.screen = Screen::Main;
         match name {
-            "chat-dark" => self.cfg.prefs.theme = ThemeChoice::Dark,
-            "emoji-picker" => self.ex.emoji_open = true,
+            "chat-dark" => {
+                self.cfg.prefs.theme = ThemeChoice::Dark;
+                self.ex.attachments = vec![
+                    std::path::PathBuf::from("holiday-clip.mp4"),
+                    std::path::PathBuf::from("notes.pdf"),
+                ];
+            }
+            "emoji-picker" => {
+                self.ex.attachments.clear();
+                self.ex.emoji_open = true;
+            }
             "switcher" => self.switcher = Some(("gen".into(), 0)),
             "settings-chat" => {
                 self.settings_open = true;
