@@ -1306,15 +1306,26 @@ impl App {
                 ui.add_space(6.0);
                 ui.checkbox(&mut self.remember, "Remember me on this computer");
                 ui.add_space(10.0);
-                let clicked = ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(RichText::new("Log In").strong().color(Color32::WHITE))
-                            .fill(p.brand)
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(width, 38.0)),
-                    )
-                    .clicked();
+                // painted by hand so the label is centred and the button glows on hover
+                let (brect, bresp) = ui.allocate_exact_size(
+                    Vec2::new(width, 40.0),
+                    if busy { Sense::hover() } else { Sense::click() },
+                );
+                let bh = crate::anim::hover(ui, bresp.id, bresp.hovered() && !busy);
+                let fill = if busy {
+                    crate::theme::lerp(p.bg_tertiary, p.brand, 0.5)
+                } else {
+                    crate::theme::lerp(p.brand, p.brand_light, 0.18 * bh)
+                };
+                ui.painter().rect_filled(brect.expand(bh), 8.0, fill);
+                ui.painter().text(
+                    brect.center(),
+                    Align2::CENTER_CENTER,
+                    if busy { "Signing in…" } else { "Log In" },
+                    crate::fonts::bold(15.0),
+                    Color32::WHITE,
+                );
+                let clicked = bresp.clicked();
                 if (clicked || submit) && !busy {
                     self.login_error = None;
                     if self.use_token {

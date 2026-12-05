@@ -40,6 +40,7 @@ yourself.
 - Ctrl+K quick switcher, Ctrl+F channel search, Alt+Up/Down to change channel,
   Up to edit your last message
 - Date dividers, coloured names and a hover toolbar on every message
+- Click an image to view it full-size inside the app
 
 ### Why the RAM stays low
 
