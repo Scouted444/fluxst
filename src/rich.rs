@@ -395,7 +395,7 @@ fn render_text(ui: &mut egui::Ui, rc: &RichCtx, text: &str, faded: bool) {
         && !text.contains("http")
         && !has_emoji(text);
     if simple {
-        ui.label(RichText::new(text).color(color));
+        ui.label(RichText::new(text).size(15.0).color(color));
         return;
     }
     let lines: Vec<(LineKind, Vec<Tok>)> = text
@@ -428,7 +428,7 @@ fn render_text(ui: &mut egui::Ui, rc: &RichCtx, text: &str, faded: bool) {
             LineKind::Heading(1) => (22.0, true),
             LineKind::Heading(2) => (19.0, true),
             LineKind::Heading(_) => (16.5, true),
-            _ => (14.0, false),
+            _ => (15.0, false),
         };
         let size = if only_emoji {
             44.0

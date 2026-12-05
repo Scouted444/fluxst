@@ -3925,7 +3925,7 @@ fn message_list(
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.add_space(2.0);
+                ui.add_space(1.0);
                 // reply preview with a curved connector up from the avatar
                 if let Some(r) = &m.reply {
                     let y = ui.cursor().top() + 8.0;
@@ -4093,7 +4093,7 @@ fn message_list(
                 } else if m.pending {
                     ui.label(RichText::new("Sending…").size(11.0).color(p.text_faint));
                 }
-                ui.add_space(2.0);
+                ui.add_space(1.0);
             });
         });
 
