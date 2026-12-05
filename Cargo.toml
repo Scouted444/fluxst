@@ -48,7 +48,6 @@ arboard = "3.6"
 
 # Voice and video calls (Fluxer uses LiveKit) and the webcam
 livekit = { version = "0.10", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
-futures-util = "0.3"
 nokhwa = { version = "0.10", features = ["input-native"] }
 
 # Misc
