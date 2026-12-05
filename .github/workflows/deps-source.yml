@@ -1,0 +1,51 @@
+# Manually run: fetches the source of some dependencies and pushes it to the
+# "deps-src" branch so their APIs can be read while developing.
+name: Dependency source
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: "Cargo dependency lines, separated by ;"
+        required: true
+        default: 'livekit = "0.7"'
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch
+        shell: bash
+        run: |
+          mkdir -p /tmp/probe/src && cd /tmp/probe
+          printf '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n' > Cargo.toml
+          echo "${{ github.event.inputs.crates }}" | tr ';' '\n' >> Cargo.toml
+          echo 'fn main() {}' > src/main.rs
+          cargo fetch
+          cargo tree --depth 1 > /tmp/tree.txt || true
+          mkdir -p /tmp/out
+          cp /tmp/tree.txt /tmp/out/
+          cp Cargo.lock /tmp/out/
+          for d in ~/.cargo/registry/src/*/*; do
+            n=$(basename "$d")
+            case "$n" in
+              livekit-*|libwebrtc-*|nokhwa-*|nokhwa-core-*|webrtc-sys-0*) 
+                mkdir -p "/tmp/out/$n"
+                (cd "$d" && find . -name '*.rs' -o -name 'Cargo.toml' -o -name 'build.rs' -o -name 'README.md' | cpio -pdm "/tmp/out/$n" 2>/dev/null) ;;
+            esac
+          done
+          ls /tmp/out
+      - name: Push
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan deps-src
+          git rm -rf --cached . > /dev/null
+          rm -rf deps && mkdir deps && cp -r /tmp/out/* deps/
+          git add deps
+          git commit -qm "Dependency source"
+          git push -f origin deps-src
