@@ -16,10 +16,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const TYPING_TIMEOUT: Duration = Duration::from_secs(9);
 
-#[derive(PartialEq)]
 #[path = "demo.rs"]
 mod demo;
 
+#[derive(PartialEq)]
 pub(crate) enum Screen {
     Login,
     Mfa,
