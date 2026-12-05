@@ -1,6 +1,6 @@
 [package]
 name = "fluxst"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A lightweight native Fluxer client written in Rust - no Electron, no browser engine"
 license = "MIT"
@@ -28,6 +28,9 @@ altcha = "0.1"
 
 # Native "choose a file" dialog for avatar uploads (no GTK needed on Linux)
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+# Decoding profile pictures (pure Rust decoders, no system libraries)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 # Misc
 dirs = "5"

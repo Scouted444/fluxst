@@ -4,6 +4,7 @@
 mod app;
 mod captcha;
 mod config;
+mod images;
 mod model;
 mod net;
 mod settings;
@@ -15,8 +16,12 @@ fn main() -> eframe::Result<()> {
     // Pick one TLS crypto backend up front so HTTPS and WebSocket agree.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("Fluxst")
             .with_app_id("fluxst")
             .with_inner_size([1100.0, 720.0])
@@ -29,4 +34,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
+}
+
+/// Window/taskbar icon, decoded from the logo bundled into the binary.
+fn app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }

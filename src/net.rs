@@ -66,6 +66,11 @@ pub enum Cmd {
         action: AccountAction,
         proof: Option<SudoProof>,
     },
+    FetchImage {
+        key: String,
+        url: String,
+        px: u32,
+    },
     Logout,
 }
 
@@ -159,6 +164,15 @@ pub enum Ev {
         instance: String,
         token: String,
         remember: bool,
+        media: String,
+    },
+    Image {
+        key: String,
+        size: [usize; 2],
+        rgba: Vec<u8>,
+    },
+    ImageFailed {
+        key: String,
     },
     GatewayStatus(String, bool),
     Ready {
@@ -263,6 +277,7 @@ pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Cmd>, mpsc::Receiver<Ev>) {
 struct Endpoints {
     api: String,
     gateway: String,
+    media: String,
 }
 
 #[derive(Debug)]
@@ -424,9 +439,15 @@ async fn discover(http: &Client, instance: &str) -> Result<Endpoints, String> {
                 .trim_end_matches('/')
                 .trim_end_matches("/v1")
                 .to_string();
+            let media = e["media"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
             return Ok(Endpoints {
                 api,
                 gateway: gw.to_string(),
+                media,
             });
         }
     }
@@ -483,6 +504,8 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
     let (itx, mut irx) = unbounded_channel::<Internal>();
     let mut pending_mfa: Option<PendingMfa> = None;
     let mut session: Option<Session> = None;
+    // At most 6 image downloads at once so avatars never crowd out messages.
+    let img_sem = Arc::new(tokio::sync::Semaphore::new(6));
 
     loop {
         tokio::select! {
@@ -493,7 +516,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
                     let api = Api { http: http.clone(), base: ep.api.clone(), token: token.clone(), sudo: Arc::default() };
                     match api.call(Method::GET, "/users/@me", None).await {
                         Ok(me) => {
-                            out.send(Ev::LoggedIn { instance, token: token.clone(), remember });
+                            out.send(Ev::LoggedIn { instance, token: token.clone(), remember, media: ep.media.clone() });
                             out.send(Ev::Account(parse_account(&me)));
                             let stop = start_gateway(&ep.gateway, &token, &out);
                             if let Some(old) = session.replace(Session { api, gateway_url: ep.gateway.clone(), stop }) {
@@ -517,7 +540,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, out: Out) {
             },
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return };
-                handle_cmd(cmd, &http, &out, &itx, &mut pending_mfa, &mut session);
+                handle_cmd(cmd, &http, &out, &itx, &mut pending_mfa, &mut session, &img_sem);
             }
         }
     }
@@ -530,6 +553,7 @@ fn handle_cmd(
     itx: &UnboundedSender<Internal>,
     pending_mfa: &mut Option<PendingMfa>,
     session: &mut Option<Session>,
+    img_sem: &Arc<tokio::sync::Semaphore>,
 ) {
     match cmd {
         Cmd::Login {
@@ -604,6 +628,16 @@ fn handle_cmd(
                     Err(e) => out.send(Ev::LoginError(format!("Network error: {e}"))),
                 }
             });
+        }
+        Cmd::FetchImage { key, url, px } => {
+            tokio::spawn(fetch_image(
+                http.clone(),
+                img_sem.clone(),
+                key,
+                url,
+                px,
+                out.clone(),
+            ));
         }
         Cmd::Logout => {
             if let Some(s) = session.take() {
@@ -758,6 +792,39 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
             }
         }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- images
+
+async fn fetch_image(
+    http: Client,
+    sem: Arc<tokio::sync::Semaphore>,
+    key: String,
+    url: String,
+    px: u32,
+    out: Out,
+) {
+    let _permit = sem.acquire_owned().await.ok();
+    let bytes = match http.get(&url).send().await {
+        Ok(r) if r.status().is_success() => r.bytes().await.ok(),
+        _ => None,
+    };
+    let Some(bytes) = bytes else {
+        return out.send(Ev::ImageFailed { key });
+    };
+    let decoded = tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).ok()?;
+        let img = img.thumbnail(px, px).to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        Some((size, img.into_raw()))
+    })
+    .await
+    .ok()
+    .flatten();
+    match decoded {
+        Some((size, rgba)) => out.send(Ev::Image { key, size, rgba }),
+        None => out.send(Ev::ImageFailed { key }),
     }
 }
 

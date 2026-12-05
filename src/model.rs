@@ -17,6 +17,7 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub display: Option<String>,
+    pub avatar: Option<String>,
 }
 
 impl User {
@@ -57,6 +58,7 @@ impl Channel {
 pub struct Guild {
     pub id: String,
     pub name: String,
+    pub icon: Option<String>,
     /// `None` means "this update didn't include channels, keep the ones we have".
     pub channels: Option<Vec<Channel>>,
 }
@@ -123,6 +125,7 @@ pub fn parse_user(v: &Value) -> User {
         id: s(v, "id").unwrap_or_default(),
         username: s(v, "username").unwrap_or_default(),
         display: s(v, "global_name").filter(|x| !x.is_empty()),
+        avatar: s(v, "avatar").filter(|x| !x.is_empty()),
     }
 }
 
@@ -173,7 +176,18 @@ pub fn parse_guild(v: &Value) -> Option<(Guild, Vec<User>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Some((Guild { id, name, channels }, users))
+    let icon = s(props, "icon")
+        .or_else(|| s(v, "icon"))
+        .filter(|x| !x.is_empty());
+    Some((
+        Guild {
+            id,
+            name,
+            icon,
+            channels,
+        },
+        users,
+    ))
 }
 
 pub fn parse_message(v: &Value) -> Option<Message> {

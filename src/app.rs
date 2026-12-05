@@ -1,4 +1,5 @@
 use crate::config::{Config, Prefs};
+use crate::images::Images;
 use crate::model::*;
 use crate::net::{self, AccountAction, Cmd, EmailStep, Ev};
 use crate::settings::{BusyKind, EmailStage, SettingsState, SudoDialog};
@@ -79,6 +80,8 @@ pub struct App {
     nonce_counter: u64,
     gateway_status: (String, bool),
     pub(crate) ram: Option<usize>,
+    pub(crate) images: Images,
+    mention_sel: usize,
     ram_checked: Option<Instant>,
     toast: Option<(String, Instant)>,
 
@@ -139,6 +142,8 @@ impl App {
             toast: None,
             settings_open: false,
             st: SettingsState::default(),
+            images: Images::default(),
+            mention_sel: 0,
             cfg,
         };
         app.apply_prefs(&cc.egui_ctx);
@@ -185,6 +190,45 @@ impl App {
             .get(id)
             .map(|u| u.name().to_string())
             .unwrap_or_else(|| "Someone".into())
+    }
+
+    /// People to suggest for "@": recent speakers here first, then DM members, then everyone known.
+    fn mention_candidates(&self, channel_id: &str, query: &str) -> Vec<User> {
+        let mut ids: Vec<&str> = Vec::new();
+        if let Some(entry) = self.messages.get(channel_id) {
+            for m in entry.list.iter().rev() {
+                ids.push(&m.author.id);
+            }
+        }
+        if let Some(c) = self.find_channel(channel_id) {
+            ids.extend(c.recipients.iter().map(|u| u.id.as_str()));
+        }
+        ids.extend(self.users.keys().map(String::as_str));
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(u) = self.users.get(id) else {
+                continue;
+            };
+            if u.username.is_empty() {
+                continue;
+            }
+            let name_match = u.username.to_lowercase().starts_with(query)
+                || u.display
+                    .as_deref()
+                    .map(|d| d.to_lowercase().starts_with(query))
+                    .unwrap_or(false);
+            if name_match {
+                out.push(u.clone());
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     fn find_channel(&self, id: &str) -> Option<&Channel> {
@@ -235,18 +279,25 @@ impl App {
         if u.id.is_empty() {
             return;
         }
-        let keep = self
-            .users
-            .get(&u.id)
-            .map(|old| old.username.is_empty() && !u.username.is_empty());
-        if keep.unwrap_or(true) {
-            self.users.insert(u.id.clone(), u.clone());
+        match self.users.get_mut(&u.id) {
+            Some(old) => {
+                if !u.username.is_empty() {
+                    old.username = u.username.clone();
+                    old.display = u.display.clone();
+                }
+                if u.avatar.is_some() {
+                    old.avatar = u.avatar.clone();
+                }
+            }
+            None => {
+                self.users.insert(u.id.clone(), u.clone());
+            }
         }
     }
 
     // ------------------------------------------------------------ events
 
-    fn handle_events(&mut self) {
+    fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.ev.try_recv() {
             match ev {
                 Ev::LoginBusy(msg) => {
@@ -273,7 +324,9 @@ impl App {
                     instance,
                     token,
                     remember,
+                    media,
                 } => {
+                    self.images.media = media;
                     self.busy = Some("Loading your servers…".into());
                     self.login_error = None;
                     self.password.clear();
@@ -284,6 +337,8 @@ impl App {
                     self.cfg.save();
                     self.screen = Screen::Main;
                 }
+                Ev::Image { key, size, rgba } => self.images.loaded(ctx, key, size, rgba),
+                Ev::ImageFailed { key } => self.images.failed(key),
                 Ev::TokenRotated(token) => {
                     if self.cfg.token.is_some() {
                         self.cfg.token = Some(token);
@@ -554,6 +609,9 @@ impl App {
     fn upsert_guild(&mut self, g: Guild) {
         if let Some(existing) = self.guilds.iter_mut().find(|x| x.id == g.id) {
             existing.name = g.name;
+            if g.icon.is_some() {
+                existing.icon = g.icon;
+            }
             if g.channels.is_some() {
                 existing.channels = g.channels;
             }
@@ -674,6 +732,7 @@ impl App {
         self.composer.clear();
         self.settings_open = false;
         self.st = SettingsState::default();
+        self.images.clear();
         self.gateway_status = ("Offline".into(), false);
     }
 
@@ -684,7 +743,7 @@ impl App {
     }
 
     fn send_message(&mut self) {
-        let text = self.composer.trim().to_string();
+        let text = encode_mentions(self.composer.trim(), &self.users);
         let Some(channel_id) = self.selected_channel.clone() else {
             return;
         };
@@ -1025,6 +1084,7 @@ impl App {
                     editing: &self.editing,
                     prefs: &self.cfg.prefs,
                     pal: &p,
+                    images: &self.images,
                 };
                 egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
@@ -1123,6 +1183,7 @@ impl App {
                                 self.selected_guild.is_none(),
                                 dm_unread,
                                 None,
+                                None,
                             ) {
                                 self.selected_guild = None;
                             }
@@ -1140,6 +1201,7 @@ impl App {
                                     .any(|c| self.unread.contains(&c.id));
                                 let selected =
                                     self.selected_guild.as_deref() == Some(g.id.as_str());
+                                let icon = self.images.guild(&g.id, g.icon.as_deref(), 96);
                                 if rail_button(
                                     ui,
                                     &p,
@@ -1148,6 +1210,7 @@ impl App {
                                     selected,
                                     unread,
                                     Some(&g.id),
+                                    icon.as_ref(),
                                 ) {
                                     clicked = Some(g.id.clone());
                                 }
@@ -1224,13 +1287,21 @@ impl App {
                                             .first()
                                             .map(|u| u.id.clone())
                                             .unwrap_or_else(|| c.id.clone());
+                                        let hash = self
+                                            .users
+                                            .get(&first)
+                                            .and_then(|u| u.avatar.clone())
+                                            .or_else(|| {
+                                                c.recipients.first().and_then(|u| u.avatar.clone())
+                                            });
+                                        let tex = self.images.user(&first, hash.as_deref(), 64);
                                         if nav_row(
                                             ui,
                                             &p,
                                             &title,
                                             selected,
                                             unread,
-                                            RowIcon::Avatar(&first),
+                                            RowIcon::Avatar(&first, tex),
                                         )
                                         .clicked()
                                         {
@@ -1319,11 +1390,12 @@ impl App {
                         return;
                     };
                     let status_color = p.status_color(&self.status);
+                    let my_tex = self.images.user(&me.id, me.avatar.as_deref(), 64);
                     let resp = ui
                         .scope(|ui| {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                            paint_avatar(ui, rect, &me.id, me.name());
+                            paint_avatar(ui, rect, &me.id, me.name(), my_tex.as_ref());
                             let dot = rect.right_bottom() - Vec2::splat(5.0);
                             ui.painter().circle_filled(dot, 6.5, p.bg_secondary_alt);
                             ui.painter().circle_filled(dot, 4.5, status_color);
@@ -1438,7 +1510,115 @@ impl App {
                         });
                 }
 
-                let composer_id = egui::Id::new("composer");
+                let composer_id = egui::Id::new("fluxst_message_input");
+
+                // ---- @mention picker
+                let candidates = match mention_query(&self.composer) {
+                    Some(q) => self.mention_candidates(channel_id, &q),
+                    None => Vec::new(),
+                };
+                if candidates.is_empty() {
+                    self.mention_sel = 0;
+                } else {
+                    self.mention_sel = self.mention_sel.min(candidates.len() - 1);
+                }
+                let mut pick: Option<usize> = None;
+                if !candidates.is_empty() && ui.memory(|m| m.has_focus(composer_id)) {
+                    let n = candidates.len();
+                    let sel = &mut self.mention_sel;
+                    ui.input_mut(|i| {
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            *sel = (*sel + 1) % n;
+                        }
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            *sel = (*sel + n - 1) % n;
+                        }
+                        if !i.modifiers.shift
+                            && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        {
+                            pick = Some(*sel);
+                        }
+                    });
+                }
+                if !candidates.is_empty() {
+                    egui::Frame::none()
+                        .fill(p.bg_secondary_alt)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("MEMBERS")
+                                    .small()
+                                    .strong()
+                                    .color(p.text_faint),
+                            );
+                            for (idx, u) in candidates.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 30.0),
+                                    Sense::click(),
+                                );
+                                if idx == self.mention_sel || resp.hovered() {
+                                    ui.painter().rect_filled(rect, 4.0, p.selected);
+                                }
+                                let av = egui::Rect::from_center_size(
+                                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                                    Vec2::splat(22.0),
+                                );
+                                let tex = self.images.user(&u.id, u.avatar.as_deref(), 64);
+                                paint_avatar(ui, av, &u.id, u.name(), tex.as_ref());
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 34.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    u.name(),
+                                    FontId::proportional(14.0),
+                                    p.text_primary,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    format!("@{}", u.username),
+                                    FontId::proportional(12.0),
+                                    p.text_muted,
+                                );
+                                if resp.clicked() {
+                                    pick = Some(idx);
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+                if let Some(idx) = pick {
+                    if let Some(u) = candidates.get(idx) {
+                        let keep = self
+                            .composer
+                            .rfind(char::is_whitespace)
+                            .map(|i| {
+                                i + self.composer[i..]
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.len_utf8())
+                                    .unwrap_or(1)
+                            })
+                            .unwrap_or(0);
+                        self.composer.truncate(keep);
+                        self.composer.push_str(&format!("@{} ", u.username));
+                        self.mention_sel = 0;
+                        // put the text cursor after the inserted name
+                        if let Some(mut state) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), composer_id)
+                        {
+                            let end = egui::text::CCursor::new(self.composer.chars().count());
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            state.store(ui.ctx(), composer_id);
+                        }
+                        ui.memory_mut(|m| m.request_focus(composer_id));
+                    }
+                }
+
                 let enter_sends = self.cfg.prefs.enter_sends;
                 let before = self.composer.len();
                 let hint = if enter_sends {
@@ -1546,7 +1726,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_events();
+        self.handle_events(ctx);
         self.apply_prefs(ctx);
 
         if self
@@ -1558,10 +1738,15 @@ impl eframe::App for App {
             self.ram_checked = Some(Instant::now());
         }
 
+        self.images.enabled = self.cfg.prefs.show_pictures;
         match self.screen {
             Screen::Main if self.settings_open => self.settings_ui(ctx),
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
+        }
+        // Download any profile pictures that were needed this frame.
+        for (key, url, px) in self.images.take_wanted() {
+            self.send(Cmd::FetchImage { key, url, px });
         }
 
         let now = Instant::now();
@@ -1617,8 +1802,20 @@ fn initials(name: &str) -> String {
     }
 }
 
-pub(crate) fn paint_avatar(ui: &egui::Ui, rect: egui::Rect, id: &str, name: &str) {
+pub(crate) fn paint_avatar(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    id: &str,
+    name: &str,
+    tex: Option<&egui::TextureHandle>,
+) {
     let size = rect.width();
+    if let Some(tex) = tex {
+        egui::Image::new((tex.id(), rect.size()))
+            .rounding(size / 2.0)
+            .paint_at(ui, rect);
+        return;
+    }
     ui.painter()
         .circle_filled(rect.center(), size / 2.0, id_color(id));
     let letter: String = name
@@ -1635,9 +1832,9 @@ pub(crate) fn paint_avatar(ui: &egui::Ui, rect: egui::Rect, id: &str, name: &str
     );
 }
 
-fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32) {
+fn avatar(ui: &mut egui::Ui, id: &str, name: &str, size: f32, tex: Option<&egui::TextureHandle>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_avatar(ui, rect, id, name);
+    paint_avatar(ui, rect, id, name, tex);
 }
 
 fn rail_button(
@@ -1648,6 +1845,7 @@ fn rail_button(
     selected: bool,
     unread: bool,
     color_id: Option<&str>,
+    icon: Option<&egui::TextureHandle>,
 ) -> bool {
     let size = 48.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
@@ -1662,19 +1860,25 @@ fn rail_button(
         (true, Some(id)) => id_color(id),
         (false, _) => p.rail_item,
     };
-    ui.painter().rect_filled(rect, rounding, fill);
-    let fg = if selected || hovered {
-        Color32::WHITE
+    if let Some(tex) = icon {
+        egui::Image::new((tex.id(), rect.size()))
+            .rounding(rounding)
+            .paint_at(ui, rect);
     } else {
-        p.text_secondary
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(16.0),
-        fg,
-    );
+        ui.painter().rect_filled(rect, rounding, fill);
+        let fg = if selected || hovered {
+            Color32::WHITE
+        } else {
+            p.text_secondary
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(16.0),
+            fg,
+        );
+    }
     // left "pill" indicator like the official client
     let pill_h = if selected {
         36.0
@@ -1698,7 +1902,7 @@ fn rail_button(
 
 enum RowIcon<'a> {
     Text(&'a str),
-    Avatar(&'a str),
+    Avatar(&'a str, Option<egui::TextureHandle>),
 }
 
 /// A sidebar row (channel or DM) with hover/selected backgrounds.
@@ -1711,7 +1915,7 @@ fn nav_row(
     icon: RowIcon,
 ) -> egui::Response {
     let height = match icon {
-        RowIcon::Avatar(_) => 42.0,
+        RowIcon::Avatar(..) => 42.0,
         RowIcon::Text(_) => 32.0,
     };
     let (rect, resp) =
@@ -1739,12 +1943,12 @@ fn nav_row(
             );
             x += 24.0;
         }
-        RowIcon::Avatar(id) => {
+        RowIcon::Avatar(id, tex) => {
             let r = egui::Rect::from_center_size(
                 egui::pos2(x + 16.0, rect.center().y),
                 Vec2::splat(32.0),
             );
-            paint_avatar(ui, r, id, text);
+            paint_avatar(ui, r, id, text, tex.as_ref());
             x += 42.0;
         }
     }
@@ -1824,6 +2028,57 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// Turn `<@id>`, `<#id>` and `<:emoji:id>` into readable text.
+/// Private-use characters that bracket a mention inside resolved text.
+const MENTION_START: char = '\u{E000}';
+const MENTION_END: char = '\u{E001}';
+
+/// Does this message mention the given user (directly, or via @everyone / @here)?
+fn mentions_user(content: &str, user_id: &str) -> bool {
+    !user_id.is_empty()
+        && (content.contains(&format!("<@{user_id}>"))
+            || content.contains(&format!("<@!{user_id}>"))
+            || content.contains("@everyone")
+            || content.contains("@here"))
+}
+
+/// If the message box ends in "@something", return "something" (lowercased).
+fn mention_query(text: &str) -> Option<String> {
+    if text.is_empty() || text.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token = text.rsplit(char::is_whitespace).next()?;
+    let q = token.strip_prefix('@')?;
+    if q.contains('@') || q.len() > 32 {
+        return None;
+    }
+    Some(q.to_lowercase())
+}
+
+/// Turn "@username" typed in the message box into a real `<@id>` mention.
+fn encode_mentions(text: &str, users: &HashMap<String, User>) -> String {
+    if !text.contains('@') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        let trailing_ws = &piece[word.len()..];
+        if let Some(name) = word.strip_prefix('@') {
+            let core = name.trim_end_matches(|c: char| ",.!?:;)".contains(c));
+            let punct = &name[core.len()..];
+            let lower = core.to_lowercase();
+            if !core.is_empty() && lower != "everyone" && lower != "here" {
+                if let Some(u) = users.values().find(|u| u.username.to_lowercase() == lower) {
+                    out.push_str(&format!("<@{}>{punct}{trailing_ws}", u.id));
+                    continue;
+                }
+            }
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
 fn resolve_mentions(
     text: &str,
     users: &HashMap<String, User>,
@@ -1846,7 +2101,7 @@ fn resolve_mentions(
             if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
                 if id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty() {
                     Some(format!(
-                        "@{}",
+                        "{MENTION_START}@{}{MENTION_END}",
                         users
                             .get(id)
                             .map(|u| u.name().to_string())
@@ -1856,7 +2111,7 @@ fn resolve_mentions(
                     None
                 }
             } else if let Some(id) = inner.strip_prefix('#') {
-                channel_name(id).map(|n| format!("#{n}"))
+                channel_name(id).map(|n| format!("{MENTION_START}#{n}{MENTION_END}"))
             } else if inner.starts_with(':') || inner.starts_with("a:") {
                 inner.split(':').nth(1).map(|n| format!(":{n}:"))
             } else {
@@ -1901,22 +2156,44 @@ fn render_content(ui: &mut egui::Ui, p: &Palette, text: &str) {
 }
 
 fn render_text(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    if !text.contains("http://") && !text.contains("https://") {
+    let has_links = text.contains("http://") || text.contains("https://");
+    let has_mentions =
+        text.contains(MENTION_START) || text.contains("@everyone") || text.contains("@here");
+    if !has_links && !has_mentions {
         ui.label(RichText::new(text).color(p.text_chat));
         return;
     }
+    let text = text
+        .replace(
+            "@everyone",
+            &format!("{MENTION_START}@everyone{MENTION_END}"),
+        )
+        .replace("@here", &format!("{MENTION_START}@here{MENTION_END}"));
     for line in text.lines() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (i, word) in line.split(' ').enumerate() {
-                if i > 0 {
-                    ui.label(" ");
+            // alternate: plain, mention, plain, mention...
+            let mut in_mention = false;
+            for chunk in line.split(|c| c == MENTION_START || c == MENTION_END) {
+                if in_mention {
+                    ui.label(
+                        RichText::new(chunk)
+                            .color(p.brand_light)
+                            .background_color(p.brand.linear_multiply(0.3)),
+                    );
+                } else {
+                    for (i, word) in chunk.split(' ').enumerate() {
+                        if i > 0 {
+                            ui.label(" ");
+                        }
+                        if word.starts_with("http://") || word.starts_with("https://") {
+                            ui.hyperlink(word);
+                        } else if !word.is_empty() {
+                            ui.label(RichText::new(word).color(p.text_chat));
+                        }
+                    }
                 }
-                if word.starts_with("http://") || word.starts_with("https://") {
-                    ui.hyperlink(word);
-                } else if !word.is_empty() {
-                    ui.label(RichText::new(word).color(p.text_chat));
-                }
+                in_mention = !in_mention;
             }
         });
     }
@@ -1929,6 +2206,7 @@ struct ListView<'a> {
     editing: &'a Option<(String, String)>,
     prefs: &'a Prefs,
     pal: &'a Palette,
+    images: &'a Images,
 }
 
 fn message_list(
@@ -1996,7 +2274,12 @@ fn message_list(
                 if grouped {
                     ui.add_space(gutter - 16.0);
                 } else {
-                    avatar(ui, &m.author.id, m.author_name(), 40.0);
+                    let hash =
+                        m.author.avatar.as_deref().or_else(|| {
+                            v.users.get(&m.author.id).and_then(|u| u.avatar.as_deref())
+                        });
+                    let tex = v.images.user(&m.author.id, hash, 64);
+                    avatar(ui, &m.author.id, m.author_name(), 40.0, tex.as_ref());
                     ui.add_space(gutter - 16.0 - 40.0 - 8.0);
                 }
             }
@@ -2123,7 +2406,15 @@ fn message_list(
             egui::pos2(ui.max_rect().left(), rect.top()),
             egui::pos2(ui.max_rect().right(), rect.bottom()),
         );
-        if ui.rect_contains_pointer(full) {
+        if !m.pending && mentions_user(&m.content, v.me_id) {
+            // messages that ping you get a tinted background and a bar on the left
+            ui.painter().set(
+                bg,
+                Shape::rect_filled(full, 0.0, p.warning.linear_multiply(0.10)),
+            );
+            let bar = egui::Rect::from_min_size(full.min, Vec2::new(2.0, full.height()));
+            ui.painter().rect_filled(bar, 0.0, p.warning);
+        } else if ui.rect_contains_pointer(full) {
             ui.painter().set(bg, Shape::rect_filled(full, 0.0, p.hover));
         }
 

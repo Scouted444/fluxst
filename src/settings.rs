@@ -544,7 +544,10 @@ impl App {
                 );
                 ui.painter()
                     .circle_filled(av.center(), 44.0, p.bg_secondary);
-                paint_avatar(ui, av, &acc.user.id, acc.user.name());
+                let tex = self
+                    .images
+                    .user(&acc.user.id, acc.user.avatar.as_deref(), 128);
+                paint_avatar(ui, av, &acc.user.id, acc.user.name(), tex.as_ref());
                 ui.horizontal(|ui| {
                     ui.add_space(110.0);
                     ui.vertical(|ui| {
@@ -1068,7 +1071,7 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Fluxst shows avatars as initials to save memory; others see your image.",
+                        "PNG, JPG, GIF or WebP, up to 10 MB. The new picture shows once Fluxer has processed it.",
                     )
                     .small()
                     .color(p.text_faint),
@@ -1120,7 +1123,12 @@ impl App {
                         } else {
                             self.st.display_name.trim().to_string()
                         };
-                        paint_avatar(ui, av, &acc.user.id, &name);
+                        let tex = if self.st.remove_avatar {
+                        None
+                    } else {
+                        self.images.user(&acc.user.id, acc.user.avatar.as_deref(), 128)
+                    };
+                    paint_avatar(ui, av, &acc.user.id, &name, tex.as_ref());
                         egui::Frame::none()
                             .inner_margin(Margin {
                                 left: 14.0,
@@ -1320,6 +1328,13 @@ impl App {
             &mut self.cfg.prefs.show_avatars,
             "Show avatars",
             "Only applies to the cozy layout.",
+        );
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.show_pictures,
+            "Load profile pictures and server icons",
+            "Turn off to show coloured initials instead and save a little memory and data.",
         );
         changed |= toggle_row(
             ui,

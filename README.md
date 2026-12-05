@@ -1,6 +1,9 @@
-# Fluxst
+<p align="center">
+  <img src="assets/logo-banner.png" alt="Fluxst" width="520">
+</p>
 
-A lightweight, native desktop client for [Fluxer](https://fluxer.app), written in Rust.
+<p align="center"><b>A lightweight, native desktop client for Fluxer, written in Rust.</b></p>
+
 
 The official desktop app is React running inside Electron, which means it ships a whole
 Chromium browser and uses browser-level amounts of RAM. Fluxst talks to the same Fluxer
@@ -20,8 +23,11 @@ yourself.
 - Servers, categories, text channels, DMs and group DMs
 - Live messages over the gateway, with auto-reconnect and session resume
 - Send, reply, edit, delete and copy messages (right-click a message)
-- Typing indicators, unread markers, mentions shown as names, code blocks, clickable links,
-  attachments as links, embed summaries
+- Profile pictures and server icons (small, cached, can be turned off)
+- @mentions: type `@` to pick someone; mentions of you are highlighted
+- Typing indicators, unread markers, code blocks, clickable links, attachments as links,
+  embed summaries
+- Fluxer-style Dark, Coal and Light themes, plus account and app settings
 
 ### Why the RAM stays low
 
@@ -29,11 +35,11 @@ yourself.
 - One background network thread (single-threaded async runtime)
 - Message history is capped (300 per channel, 12 channels cached); older history is
   re-fetched on demand instead of piling up
-- No images are decoded - avatars are drawn as coloured initials
+- Profile pictures are downloaded small (64px), cached, and capped in number
 
 ### Not supported (yet)
 
-Voice/video, uploading files, reactions, emoji/image rendering, notifications, server
+Voice/video, uploading files, reactions, emoji and image attachments, notifications, server
 settings and moderation tools. Use the official app or web client for those.
 
 ## Download
