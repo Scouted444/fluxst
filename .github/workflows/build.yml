@@ -40,7 +40,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked || cargo build --release
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee build.log
+
+      # Public repos don't expose build logs without a login, so on failure the
+      # compiler errors are pushed to the "ci-logs" branch where they can be read.
+      - name: Publish compiler errors
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          grep -E -A14 "^error" build.log | head -600 > /tmp/ci-errors.txt || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-logs
+          git rm -rf --cached . > /dev/null
+          cp /tmp/ci-errors.txt ci-errors.txt
+          git add ci-errors.txt
+          git commit -m "Compiler errors for ${GITHUB_SHA}"
+          git push -f origin ci-logs
 
       - name: Package
         shell: bash
