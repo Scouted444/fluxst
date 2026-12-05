@@ -1,6 +1,6 @@
 [package]
 name = "fluxst"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "A lightweight native Fluxer client written in Rust - no Electron, no browser engine"
 license = "MIT"
@@ -38,6 +38,9 @@ resvg = { version = "0.45", default-features = false }
 # Misc
 dirs = "5"
 memory-stats = "1"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

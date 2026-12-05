@@ -3,7 +3,6 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -87,27 +86,114 @@ jobs:
           git push -f origin ci-shots
           git checkout -f "${GITHUB_SHA}"
 
-      - name: Package
+      - name: Version
+        shell: bash
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DVersion=$env:VERSION" installer\fluxst.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory -Force portable | Out-Null
+          Copy-Item target\release\fluxst.exe, README.md, LICENSE portable\
+          Compress-Archive -Path portable\* -DestinationPath "release\Fluxst-$env:VERSION-windows-x64-portable.zip"
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          mkdir dist
-          cp "target/release/${{ matrix.bin }}" dist/
-          cp README.md dist/
+          mkdir -p release pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications \
+            pkg/usr/share/icons/hicolor/256x256/apps pkg/usr/share/doc/fluxst
+          cp target/release/fluxst pkg/usr/bin/
+          cp assets/icon.png pkg/usr/share/icons/hicolor/256x256/apps/fluxst.png
+          cp LICENSE pkg/usr/share/doc/fluxst/copyright
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Fluxst' \
+            'Comment=Lightweight Fluxer chat client' 'Exec=fluxst' 'Icon=fluxst' \
+            'Terminal=false' 'Categories=Network;InstantMessaging;Chat;' \
+            'StartupWMClass=fluxst' > pkg/usr/share/applications/fluxst.desktop
+          printf '%s\n' "Package: fluxst" "Version: ${VERSION}" "Section: net" "Priority: optional" \
+            "Architecture: amd64" "Depends: libc6, libgl1, libxkbcommon-x11-0" \
+            "Maintainer: Scouted444 <297305973+Scouted444@users.noreply.github.com>" \
+            "Homepage: https://github.com/Scouted444/fluxst" \
+            "Description: Lightweight native client for the Fluxer chat app" \
+            " Fluxst is a fast, low-memory Fluxer client written in Rust." > pkg/DEBIAN/control
+          dpkg-deb --build --root-owner-group pkg "release/fluxst_${VERSION}_amd64.deb"
+          mkdir -p tarball/fluxst
+          cp -r pkg/usr/share/applications/fluxst.desktop assets/icon.png target/release/fluxst README.md LICENSE tarball/fluxst/
+          tar -C tarball -czf "release/Fluxst-${VERSION}-linux-x64.tar.gz" fluxst
+
+      - name: macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p release dmg
+          APP=dmg/Fluxst.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/fluxst "$APP/Contents/MacOS/fluxst"
+          mkdir fluxst.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/logo.png --out "fluxst.iconset/icon_${s}x${s}.png" > /dev/null
+            d=$((s*2)); sips -z $d $d assets/logo.png --out "fluxst.iconset/icon_${s}x${s}@2x.png" > /dev/null
+          done
+          iconutil -c icns fluxst.iconset -o "$APP/Contents/Resources/fluxst.icns"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Fluxst</string>
+            <key>CFBundleDisplayName</key><string>Fluxst</string>
+            <key>CFBundleExecutable</key><string>fluxst</string>
+            <key>CFBundleIdentifier</key><string>io.github.scouted444.fluxst</string>
+            <key>CFBundleIconFile</key><string>fluxst</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep -s - "$APP"
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Fluxst" -srcfolder dmg -ov -format UDZO "release/Fluxst-${VERSION}-macos-arm64.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/
+          path: release/
 
-      - name: Zip for release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          cd dist
-          if [ "$RUNNER_OS" = "Windows" ]; then 7z a "../${{ matrix.artifact }}.zip" .; else zip -r "../${{ matrix.artifact }}.zip" .; fi
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  # Every push to main publishes the installers as the latest GitHub Release
+  # (tag v<version from Cargo.toml>; re-pushing the same version refreshes its files).
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
         with:
-          files: ${{ matrix.artifact }}.zip
+          path: out
+          merge-multiple: true
+      - run: ls -la out
+      - name: Move the tag to this build
+        run: |
+          git tag -f "v${VERSION}"
+          git push -f origin "v${VERSION}"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: Fluxst ${{ env.VERSION }}
+          make_latest: true
+          files: out/*
+          body: |
+            **Download for your system:**
+            - **Windows:** `Fluxst-Setup-${{ env.VERSION }}-x64.exe` (installer) or the portable `.zip`
+            - **Linux:** `fluxst_${{ env.VERSION }}_amd64.deb` (Debian/Ubuntu: `sudo apt install ./fluxst_*.deb`) or the `.tar.gz`
+            - **macOS (Apple Silicon):** `Fluxst-${{ env.VERSION }}-macos-arm64.dmg`, drag Fluxst to Applications. It isn't notarized, so the first time right-click the app and choose **Open**.
+
+            Built from ${{ github.sha }}.

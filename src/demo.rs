@@ -239,7 +239,7 @@ impl App {
             let [w, h] = image.size;
             let mut rgba = Vec::with_capacity(w * h * 4);
             for c in &image.pixels {
-                rgba.extend_from_slice(&c.to_srgba_unmultiplied());
+                rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
             }
             if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
                 let _ = img.save(&path);

@@ -2016,24 +2016,29 @@ impl App {
                                         let natural: f32 = ui.fonts(|f| {
                                             seq.chars().map(|c| f.glyph_width(&font, c)).sum()
                                         });
-                                        let first =
-                                            seq.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                                        let hidden = egui::TextFormat {
-                                            color: Color32::TRANSPARENT,
-                                            ..normal.clone()
+                                        // Blow the invisible glyphs up until they are
+                                        // exactly as wide as the emoji picture, keeping
+                                        // the row height the same.
+                                        let scale = if natural > 0.5 {
+                                            (COMPOSER_EMOJI / natural).clamp(0.2, 6.0)
+                                        } else {
+                                            1.0
                                         };
+                                        let row_h = ui.fonts(|f| f.row_height(&font));
                                         job.append(
-                                            &seq[..first],
+                                            seq,
                                             0.0,
                                             egui::TextFormat {
-                                                extra_letter_spacing: (COMPOSER_EMOJI - natural)
-                                                    .max(0.0),
-                                                ..hidden.clone()
+                                                font_id: egui::FontId::new(
+                                                    font.size * scale,
+                                                    font.family.clone(),
+                                                ),
+                                                color: Color32::TRANSPARENT,
+                                                line_height: Some(row_h),
+                                                valign: egui::Align::Center,
+                                                ..Default::default()
                                             },
                                         );
-                                        if seq.len() > first {
-                                            job.append(&seq[first..], 0.0, hidden);
-                                        }
                                         last = b1;
                                     }
                                     if last < text.len() {

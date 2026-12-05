@@ -47,11 +47,15 @@ Voice/video, reactions, notifications, server settings and moderation tools. Use
 
 ## Download
 
-Every push builds Windows, Linux and macOS binaries in GitHub Actions
-(Actions tab -> latest run -> Artifacts). Pushing a tag like `v0.1.0` also publishes them
-as a GitHub Release.
+Grab the latest version from the [Releases page](https://github.com/Scouted444/fluxst/releases/latest):
 
-On macOS the binary isn't signed, so right-click -> Open the first time.
+| System | File |
+| --- | --- |
+| Windows | `Fluxst-Setup-<version>-x64.exe` installer (Start menu + optional desktop shortcut, uninstaller), or the portable `.zip` |
+| Linux | `fluxst_<version>_amd64.deb` (`sudo apt install ./fluxst_*.deb`), or the `.tar.gz` |
+| macOS (Apple Silicon) | `Fluxst-<version>-macos-arm64.dmg`, drag Fluxst into Applications (first launch: right-click > Open) |
+
+Every push to `main` builds all three in GitHub Actions and publishes them as the latest release.
 
 ## Building it yourself
 
