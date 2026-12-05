@@ -88,6 +88,23 @@ pub enum Cmd {
         duration: u32,
         waveform: Vec<u8>,
     },
+    /// join, move or leave voice (gateway opcode 4)
+    VoiceState {
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        connection_id: Option<String>,
+        self_mute: bool,
+        self_deaf: bool,
+        self_video: bool,
+    },
+    /// ring the other people in a DM / group call
+    RingCall {
+        channel_id: String,
+    },
+    /// decline an incoming call
+    StopRinging {
+        channel_id: String,
+    },
     /// download an audio attachment to play it
     FetchAudio {
         url: String,
@@ -285,6 +302,25 @@ pub enum Ev {
     },
     Rpc(crate::rpc::RpcEvent),
     EmojiNames(crate::images::EmojiNames),
+    VoiceState(crate::model::VoiceState),
+    VoiceServer {
+        channel_id: String,
+        guild_id: Option<String>,
+        connection_id: Option<String>,
+        endpoint: Option<String>,
+        token: Option<String>,
+        e2ee_key: Option<String>,
+        p2p: bool,
+    },
+    /// a DM/group call started or changed: who's being rung, who's in it
+    Call {
+        channel_id: String,
+        ringing: Vec<String>,
+        states: Vec<crate::model::VoiceState>,
+    },
+    CallGone {
+        channel_id: String,
+    },
     Audio {
         url: String,
         data: Result<std::sync::Arc<Vec<u8>>, String>,
@@ -804,6 +840,37 @@ fn handle_cmd(
                     icon: s(&v, "icon"),
                 });
             });
+        }
+        Cmd::VoiceState {
+            guild_id,
+            channel_id,
+            connection_id,
+            self_mute,
+            self_deaf,
+            self_video,
+        } => {
+            let mut d = json!({
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "self_mute": self_mute,
+                "self_deaf": self_deaf,
+                "self_video": self_video,
+                "self_stream": false,
+            });
+            if let Some(c) = connection_id {
+                d["connection_id"] = json!(c);
+            }
+            gateway_send(json!({ "op": 4, "d": d }));
+        }
+        Cmd::RingCall { channel_id } => {
+            let path = format!("/channels/{channel_id}/call/ring");
+            if let Err(e) = api.call(Method::POST, &path, Some(json!({}))).await {
+                out.send(Ev::Toast(format!("Couldn't ring: {}", e.message)));
+            }
+        }
+        Cmd::StopRinging { channel_id } => {
+            let path = format!("/channels/{channel_id}/call/stop-ringing");
+            let _ = api.call(Method::POST, &path, Some(json!({}))).await;
         }
         Cmd::FetchAudio { url } => {
             let (http, out) = (http.clone(), out.clone());
@@ -1850,6 +1917,18 @@ struct GwState {
     backoff: u64,
 }
 
+/// Messages waiting to go out on the current gateway connection.
+static GATEWAY_OUT: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
+    std::sync::Mutex::new(None);
+
+fn gateway_send(v: Value) {
+    if let Ok(g) = GATEWAY_OUT.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(v.to_string());
+        }
+    }
+}
+
 fn gateway_url(base: &str) -> String {
     if base.contains("v=") {
         base.to_string()
@@ -1954,6 +2033,10 @@ async fn gateway_once(
         return Outcome::Reconnect { fresh: false };
     }
 
+    let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Ok(mut g) = GATEWAY_OUT.lock() {
+        *g = Some(gw_tx);
+    }
     let period = Duration::from_millis(interval_ms.max(1_000));
     let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
     let mut acked = true;
@@ -1973,6 +2056,11 @@ async fn gateway_once(
             _ = stop.changed() => {
                 let _ = write.send(WsMsg::Close(None)).await;
                 return Outcome::Stopped;
+            }
+            Some(text) = gw_rx.recv() => {
+                if write.send(WsMsg::Text(text)).await.is_err() {
+                    return Outcome::Reconnect { fresh: false };
+                }
             }
             msg = read.next() => match msg {
                 Some(Ok(WsMsg::Text(t))) => {
@@ -2045,10 +2133,22 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 .map(|a| a.iter().map(parse_user).collect())
                 .unwrap_or_default();
             let mut guilds = Vec::new();
+            let mut ready_voice = Vec::new();
             if let Some(arr) = d.get("guilds").and_then(Value::as_array) {
                 for g in arr {
                     if g.get("unavailable").and_then(Value::as_bool) == Some(true) {
                         continue; // full data arrives in GUILD_CREATE
+                    }
+                    let gid = s(g, "id");
+                    for v in g
+                        .get("voice_states")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(vs) = parse_voice_state(v, gid.as_deref()) {
+                            ready_voice.push(vs);
+                        }
                     }
                     if let Some((guild, mut members)) = parse_guild(g) {
                         guilds.push(guild);
@@ -2087,6 +2187,9 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 custom_status,
                 presences,
             });
+            for vs in ready_voice {
+                out.send(Ev::VoiceState(vs));
+            }
         }
         "PRESENCE_UPDATE" => {
             if let Some((user_id, status, custom)) = parse_presence(d) {
@@ -2107,9 +2210,70 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 out.send(Ev::MeUpdated(parse_user(d)));
             }
         }
+        "VOICE_STATE_UPDATE" => {
+            if let Some(vs) = parse_voice_state(d, None) {
+                out.send(Ev::VoiceState(vs));
+            }
+        }
+        "VOICE_SERVER_UPDATE" => {
+            if let Some(channel_id) = s(d, "channel_id") {
+                out.send(Ev::VoiceServer {
+                    channel_id,
+                    guild_id: s(d, "guild_id"),
+                    connection_id: s(d, "connection_id"),
+                    endpoint: s(d, "endpoint"),
+                    token: s(d, "token"),
+                    e2ee_key: s(d, "e2ee_key"),
+                    p2p: d.get("p2p").and_then(Value::as_bool).unwrap_or(false),
+                });
+            }
+        }
+        "CALL_CREATE" | "CALL_UPDATE" => {
+            if let Some(channel_id) = s(d, "channel_id") {
+                let ringing = d
+                    .get("ringing")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let states = d
+                    .get("voice_states")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| parse_voice_state(x, None))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.send(Ev::Call {
+                    channel_id,
+                    ringing,
+                    states,
+                });
+            }
+        }
+        "CALL_DELETE" => {
+            if let Some(channel_id) = s(d, "channel_id") {
+                out.send(Ev::CallGone { channel_id });
+            }
+        }
         "GUILD_CREATE" | "GUILD_UPDATE" | "GUILD_SYNC" => {
             if d.get("unavailable").and_then(Value::as_bool) == Some(true) {
                 return;
+            }
+            let gid = s(d, "id");
+            for v in d
+                .get("voice_states")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(vs) = parse_voice_state(v, gid.as_deref()) {
+                    out.send(Ev::VoiceState(vs));
+                }
             }
             if let Some((guild, users)) = parse_guild(d) {
                 out.send(Ev::GuildUpsert { guild, users });

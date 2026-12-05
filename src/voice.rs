@@ -239,6 +239,7 @@ pub struct Player {
     /// URL of what's loaded
     pub current: Option<String>,
     pub total: f32,
+    ringer: Option<rodio::Sink>,
 }
 
 impl Player {
@@ -251,6 +252,7 @@ impl Player {
             sink: None,
             current: None,
             total: 0.0,
+            ringer: None,
         })
     }
 
@@ -277,6 +279,39 @@ impl Player {
         self.current = Some(url.to_string());
         self.total = total;
         Ok(())
+    }
+
+    /// Keep a soft two-tone ring going (call every frame while ringing).
+    pub fn ring(&mut self) {
+        use rodio::Source;
+        use std::time::Duration;
+        if self.ringer.as_ref().map(|s| s.len() > 1).unwrap_or(false) {
+            return;
+        }
+        if self.ringer.is_none() {
+            self.ringer = rodio::Sink::try_new(&self.handle).ok();
+        }
+        if let Some(s) = &self.ringer {
+            for f in [659.25f32, 523.25] {
+                s.append(
+                    rodio::source::SineWave::new(f)
+                        .take_duration(Duration::from_millis(380))
+                        .fade_in(Duration::from_millis(30))
+                        .amplify(0.12),
+                );
+            }
+            s.append(
+                rodio::source::Zero::<f32>::new(1, 48_000)
+                    .take_duration(Duration::from_millis(1400)),
+            );
+            s.play();
+        }
+    }
+
+    pub fn stop_ring(&mut self) {
+        if let Some(s) = self.ringer.take() {
+            s.stop();
+        }
     }
 
     pub fn stop(&mut self) {

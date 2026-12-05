@@ -19,6 +19,9 @@ const TYPING_TIMEOUT: Duration = Duration::from_secs(9);
 #[path = "demo.rs"]
 mod demo;
 
+#[path = "calls_ui.rs"]
+mod calls_ui;
+
 #[derive(PartialEq)]
 pub(crate) enum Screen {
     Login,
@@ -176,6 +179,16 @@ pub struct App {
     pending_play: Option<(String, Option<f32>)>,
     /// when Ctrl/Cmd was last held (for pasting pictures and files)
     cmd_held_at: f64,
+    /// who is in which voice channel / call, by connection
+    voice: HashMap<String, VoiceState>,
+    /// active DM/group calls: channel -> (who's being rung, participants)
+    calls: HashMap<String, (Vec<String>, Vec<VoiceState>)>,
+    active: Option<calls_ui::ActiveCall>,
+    call_tex: HashMap<String, (egui::TextureHandle, u64)>,
+    mic_muted: bool,
+    deafened: bool,
+    /// incoming calls you've declined or answered
+    dismissed_ring: HashSet<String>,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -261,6 +274,13 @@ impl App {
             audio_loading: None,
             pending_play: None,
             cmd_held_at: -10.0,
+            voice: HashMap::new(),
+            calls: HashMap::new(),
+            active: None,
+            call_tex: HashMap::new(),
+            mic_muted: false,
+            deafened: false,
+            dismissed_ring: HashSet::new(),
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -835,6 +855,30 @@ impl App {
                 }
                 Ev::Rpc(e) => self.handle_rpc(e),
                 Ev::EmojiNames(names) => self.images.set_names(names),
+                Ev::VoiceState(vs) => self.on_voice_state(vs),
+                Ev::VoiceServer {
+                    channel_id,
+                    guild_id: _,
+                    connection_id,
+                    endpoint,
+                    token,
+                    e2ee_key,
+                    p2p,
+                } => self.on_voice_server(
+                    ctx,
+                    channel_id,
+                    connection_id,
+                    endpoint,
+                    token,
+                    e2ee_key,
+                    p2p,
+                ),
+                Ev::Call {
+                    channel_id,
+                    ringing,
+                    states,
+                } => self.on_call(channel_id, ringing, states),
+                Ev::CallGone { channel_id } => self.on_call_gone(channel_id),
                 Ev::Audio { url, data } => {
                     if self.audio_loading.as_deref() == Some(url.as_str()) {
                         self.audio_loading = None;
@@ -2183,6 +2227,7 @@ impl App {
         let p = self.pal;
         self.switcher_ui(ctx);
         self.lightbox_ui(ctx);
+        self.incoming_call_ui(ctx);
         // files dropped onto the window get attached to the next message
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
@@ -2398,6 +2443,36 @@ impl App {
                                 self.show_members = !on;
                             }
                         }
+                        let dm_like = channel
+                            .as_ref()
+                            .map(|c| c.guild_id.is_none())
+                            .unwrap_or(false);
+                        if dm_like && !self.in_call(&channel_id) {
+                            if crate::icons::button(
+                                ui,
+                                &p,
+                                crate::icons::Icon::Video,
+                                18.0,
+                                "Start a video call",
+                            )
+                            .clicked()
+                            {
+                                let ring = !self.calls.contains_key(&channel_id);
+                                self.join_voice(None, channel_id.clone(), true, ring);
+                            }
+                            if crate::icons::button(
+                                ui,
+                                &p,
+                                crate::icons::Icon::Phone,
+                                18.0,
+                                "Start a voice call",
+                            )
+                            .clicked()
+                            {
+                                let ring = !self.calls.contains_key(&channel_id);
+                                self.join_voice(None, channel_id.clone(), false, ring);
+                            }
+                        }
                         match self.search.as_mut() {
                             Some(q) => {
                                 if crate::icons::button(
@@ -2446,6 +2521,13 @@ impl App {
             }
         }
 
+        if channel.as_ref().map(|c| c.is_voice()).unwrap_or(false) {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg_primary))
+                .show(ctx, |ui| self.call_stage(ui, &channel_id, true));
+            return;
+        }
+
         self.composer_ui(ctx, &channel_id, &format!("{icon}{title}"));
 
         let mut action: Option<MsgAction> = None;
@@ -2475,6 +2557,10 @@ impl App {
                 bottom: 0.0,
             }))
             .show(ctx, |ui| {
+                // a DM call in progress shows above the chat
+                if self.in_call(&channel_id) || self.calls.contains_key(&channel_id) {
+                    self.call_stage(ui, &channel_id, false);
+                }
                 let me_id = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
                 let guilds = &self.guilds;
                 let lookup = move |id: &str| {
@@ -2801,8 +2887,10 @@ impl App {
             .frame(egui::Frame::none().fill(p.bg_secondary))
             .show(ctx, |ui| {
                 self.user_area(ui);
+                self.voice_panel(ui);
 
                 let mut open: Option<String> = None;
+                let mut join_vc: Option<(String, String)> = None;
                 let header = match &self.selected_guild {
                     None => "Direct Messages".to_string(),
                     Some(gid) => self
@@ -2918,17 +3006,28 @@ impl App {
                                         }
                                         for c in list {
                                             if c.is_voice() {
-                                                nav_row(
+                                                let selected = self.selected_channel.as_deref()
+                                                    == Some(c.id.as_str());
+                                                let here = self.in_call(&c.id);
+                                                let row = nav_row(
                                                     ui,
                                                     &p,
                                                     &c.name,
-                                                    false,
-                                                    false,
+                                                    selected,
+                                                    here,
                                                     RowIcon::Glyph(crate::icons::Icon::Speaker),
-                                                )
-                                                .on_hover_text(
-                                                    "Voice channels aren't supported in Fluxst yet",
                                                 );
+                                                if row
+                                                    .on_hover_text(if here {
+                                                        "You're here"
+                                                    } else {
+                                                        "Join voice"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    join_vc = Some((gid.clone(), c.id.clone()));
+                                                }
+                                                self.voice_channel_people(ui, &c.id);
                                                 continue;
                                             }
                                             if !c.is_text() {
@@ -2961,6 +3060,11 @@ impl App {
                     });
                 if let Some(id) = open {
                     self.open_channel(id);
+                }
+                if let Some((gid, id)) = join_vc {
+                    self.selected_channel = Some(id.clone());
+                    self.last_channel.insert(gid.clone(), id.clone());
+                    self.join_voice(Some(gid), id, false, false);
                 }
             });
     }
@@ -3057,6 +3161,7 @@ impl App {
                         if gear.clicked() {
                             self.open_settings();
                         }
+                        self.mic_buttons(ui);
                     });
                 });
             });
@@ -3589,6 +3694,7 @@ impl eframe::App for App {
         if self.screen == Screen::Main {
             self.shortcuts(ctx);
             self.paste_check(ctx);
+            self.call_tick(ctx);
         }
         self.apply_prefs(ctx);
 

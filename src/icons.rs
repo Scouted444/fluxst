@@ -44,6 +44,10 @@ pub enum Icon {
     Mic,
     Play,
     Pause,
+    Phone,
+    PhoneOff,
+    Video,
+    Headphones,
 }
 
 /// A point inside `r`, with x/y given from 0 to 1.
@@ -104,6 +108,46 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line(arc(at(r, 0.5, 0.42), w * 0.27, 0.0, PI, 12));
             seg(at(r, 0.5, 0.69), at(r, 0.5, 0.86));
             seg(at(r, 0.36, 0.86), at(r, 0.64, 0.86));
+        }
+        Icon::Phone | Icon::PhoneOff => {
+            // a handset: thick arc with ear and mouth pieces
+            let rot = if icon == Icon::PhoneOff {
+                PI * 0.75
+            } else {
+                0.0
+            };
+            let cc = at(r, 0.5, 0.5);
+            let rad = w * 0.3;
+            let a0 = PI * 0.55 + rot;
+            let a1 = PI * 1.45 + rot;
+            let thick = Stroke::new(w * 0.14, color);
+            painter.add(Shape::line(arc(cc, rad, a0, a1, 14), thick));
+            for a in [a0, a1] {
+                let pt = pos2(cc.x + rad * a.cos(), cc.y + rad * a.sin());
+                painter.circle_filled(pt, w * 0.11, color);
+            }
+        }
+        Icon::Video => {
+            let body = Rect::from_min_max(at(r, 0.08, 0.27), at(r, 0.64, 0.73));
+            painter.rect_filled(body, w * 0.08, color);
+            painter.add(Shape::convex_polygon(
+                vec![at(r, 0.68, 0.5), at(r, 0.94, 0.3), at(r, 0.94, 0.7)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Headphones => {
+            line(arc(at(r, 0.5, 0.56), w * 0.34, PI, TAU, 14));
+            painter.rect_filled(
+                Rect::from_min_max(at(r, 0.12, 0.52), at(r, 0.3, 0.86)),
+                w * 0.06,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(at(r, 0.7, 0.52), at(r, 0.88, 0.86)),
+                w * 0.06,
+                color,
+            );
         }
         Icon::Play => {
             painter.add(Shape::convex_polygon(

@@ -3,6 +3,7 @@
 
 mod anim;
 mod app;
+mod call;
 mod captcha;
 mod config;
 mod decode;

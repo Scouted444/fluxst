@@ -33,7 +33,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libgl1-mesa-dev libwayland-dev libx11-dev libasound2-dev libdbus-1-dev pkg-config
+            libxcb-xfixes0-dev libgl1-mesa-dev libwayland-dev libx11-dev libasound2-dev libdbus-1-dev pkg-config \
+            libglib2.0-dev build-essential libclang-dev libc6-dev libjpeg-turbo8-dev libv4l-dev libpulse-dev
+          # LiveKit's WebRTC needs a recent clang (it ships its own libc++)
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21 > /dev/null
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -116,7 +123,7 @@ jobs:
             'Terminal=false' 'Categories=Network;InstantMessaging;Chat;' \
             'StartupWMClass=fluxst' > pkg/usr/share/applications/fluxst.desktop
           printf '%s\n' "Package: fluxst" "Version: ${VERSION}" "Section: net" "Priority: optional" \
-            "Architecture: amd64" "Depends: libc6, libgl1, libxkbcommon-x11-0, libasound2t64 | libasound2" \
+            "Architecture: amd64" "Depends: libc6, libgl1, libxkbcommon-x11-0, libasound2t64 | libasound2, libglib2.0-0t64 | libglib2.0-0" "Recommends: libpulse0, libv4l-0t64 | libv4l-0" \
             "Maintainer: Scouted444 <297305973+Scouted444@users.noreply.github.com>" \
             "Homepage: https://github.com/Scouted444/fluxst" \
             "Description: Lightweight native client for the Fluxer chat app" \

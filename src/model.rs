@@ -152,6 +152,42 @@ pub struct ReplyPreview {
     pub snippet: String,
 }
 
+/// Someone's place in a voice channel or call.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoiceState {
+    pub guild_id: Option<String>,
+    /// None when they left
+    pub channel_id: Option<String>,
+    pub user_id: String,
+    pub connection_id: Option<String>,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub mute: bool,
+    pub deaf: bool,
+    pub self_video: bool,
+    pub self_stream: bool,
+}
+
+pub fn parse_voice_state(v: &Value, guild_id: Option<&str>) -> Option<VoiceState> {
+    let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Some(VoiceState {
+        guild_id: s(v, "guild_id").or_else(|| guild_id.map(str::to_string)),
+        channel_id: s(v, "channel_id"),
+        user_id: s(v, "user_id").or_else(|| {
+            v.get("member")
+                .and_then(|m| m.get("user"))
+                .and_then(|u| s(u, "id"))
+        })?,
+        connection_id: s(v, "connection_id"),
+        self_mute: b("self_mute"),
+        self_deaf: b("self_deaf"),
+        mute: b("mute"),
+        deaf: b("deaf"),
+        self_video: b("self_video"),
+        self_stream: b("self_stream"),
+    })
+}
+
 /// One emoji's reactions on a message.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reaction {

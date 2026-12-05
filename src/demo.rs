@@ -17,8 +17,9 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 9] = [
+const SCENES: [&str; 10] = [
     "chat-dark",
+    "voice-channel",
     "emoji-picker",
     "switcher",
     "settings-appearance",
@@ -230,6 +231,20 @@ impl App {
             older: false,
             reached_start: true,
         });
+        // a few people hanging out in voice
+        for (uid, mute) in [("101", false), ("104", true), ("105", false)] {
+            self.voice.insert(
+                format!("conn-{uid}"),
+                VoiceState {
+                    guild_id: Some("200".into()),
+                    channel_id: Some("311".into()),
+                    user_id: uid.into(),
+                    connection_id: Some(format!("conn-{uid}")),
+                    self_mute: mute,
+                    ..Default::default()
+                },
+            );
+        }
         self.unread.insert("303".into());
         self.unread.insert("202".into());
         self.screen = Screen::Main;
@@ -311,9 +326,14 @@ impl App {
             }
             "emoji-picker" => {
                 self.ex.attachments.clear();
+                self.selected_channel = Some("301".into());
                 self.ex.emoji_open = true;
             }
             "switcher" => self.switcher = Some(("gen".into(), 0)),
+            "voice-channel" => {
+                self.ex.attachments.clear();
+                self.selected_channel = Some("311".into());
+            }
             "settings-chat" => {
                 self.settings_open = true;
                 self.st.page = crate::settings::Page::Chat;
