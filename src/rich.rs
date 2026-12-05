@@ -530,7 +530,7 @@ fn render_tok(
                 RichText::new(format!(" {m} "))
                     .size(text_size)
                     .color(p.brand_light)
-                    .background_color(p.brand.linear_multiply(0.3)),
+                    .background_color(crate::theme::lerp(p.bg_primary, p.brand, 0.28)),
             );
         }
         Tok::Link(url) => {

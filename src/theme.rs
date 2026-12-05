@@ -78,6 +78,8 @@ pub struct Palette {
     pub rail_item: Color32,
     pub hover: Color32,
     pub selected: Color32,
+    /// hover highlight on the chat background
+    pub hover_chat: Color32,
     pub border: Color32,
     pub code_bg: Color32,
     pub brand: Color32,
@@ -179,7 +181,11 @@ impl Palette {
         if let Some([r, g, b]) = accent {
             let c = Color32::from_rgb(r, g, b);
             pal.brand = c;
-            pal.brand_light = lerp(c, Color32::WHITE, 0.55);
+            pal.brand_light = if pal.light {
+                lerp(c, Color32::BLACK, 0.2)
+            } else {
+                lerp(c, Color32::WHITE, 0.55)
+            };
         }
         pal
     }
@@ -205,8 +211,9 @@ impl Palette {
             bg_textarea: c(h, t, d(14.69)),
             bg_header: c(h, t, d(19.25)),
             rail_item: c(h, t, d(16.7)),
-            hover: ca(h, t, 100.0, 0.05),
-            selected: ca(h, t, 100.0, 0.10),
+            hover: c(h, t, d(14.6).max(9.0)),
+            selected: c(h, t, d(19.5).max(13.0)),
+            hover_chat: c(h, t, d(8.2).max(5.0)),
             border: ca(h, t, 50.0, 0.2),
             code_bg: c(h, t, d(13.4)),
             brand: c(bh, bs, bl),
@@ -241,12 +248,13 @@ impl Palette {
             bg_textarea: c(h, t, 95.68),
             bg_header: c(h, t, 86.18),
             rail_item: c(h, t, 87.53),
-            hover: ca(h, t, 10.0, 0.05),
-            selected: ca(h, t, 10.0, 0.10),
+            hover: c(h, t, 89.6),
+            selected: c(h, t, 86.4),
+            hover_chat: c(h, t, 96.0),
             border: ca(h, t, 40.0, 0.15),
             code_bg: c(h, t, 97.8),
             brand: c(bh, bs, bl),
-            brand_light: c(bh, 100.0, 84.0),
+            brand_light: c(bh, bs, 42.0),
             text_primary: c(h, t, 15.0),
             text_secondary: c(h, t, 33.78),
             text_chat: c(h, t, 20.99),
@@ -334,6 +342,11 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
         m(a.b(), b.b()),
         m(a.a(), b.a()),
     )
+}
+
+/// Fade a colour toward transparent (`t` = 1 keeps it as is).
+pub fn fade(c: Color32, t: f32) -> Color32 {
+    c.gamma_multiply(t.clamp(0.0, 1.0))
 }
 
 /// A filled brand-colored button, like Fluxer's primary buttons.

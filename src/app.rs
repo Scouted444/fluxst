@@ -158,6 +158,8 @@ pub struct App {
     search: Option<String>,
     show_members: bool,
     logo: Option<egui::TextureHandle>,
+    /// full-size image viewer: (image url, link to open in the browser)
+    lightbox: Option<(String, String)>,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -234,6 +236,7 @@ impl App {
             search: None,
             show_members: true,
             logo: None,
+            lightbox: None,
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -1145,11 +1148,12 @@ impl App {
                         full.top() + full.height() * cy,
                     );
                     let col = if *hue > 0.5 { p.brand_light } else { p.brand };
-                    for i in 0..10 {
+                    // opaque rings, biggest first, so it looks the same on every GPU
+                    for i in (0..16).rev() {
                         ui.painter().circle_filled(
                             c,
-                            60.0 + i as f32 * 26.0,
-                            col.linear_multiply(0.016),
+                            50.0 + i as f32 * 17.0,
+                            crate::theme::lerp(p.bg_primary, col, 0.011 * (16 - i) as f32),
                         );
                     }
                 }
@@ -1449,7 +1453,7 @@ impl App {
                                     ui.painter().rect_filled(
                                         rect,
                                         6.0,
-                                        p.hover.linear_multiply(1.5 * h),
+                                        crate::theme::fade(p.hover, 1.5 * h),
                                     );
                                 }
                                 let av = egui::Rect::from_center_size(
@@ -1699,7 +1703,7 @@ impl App {
                                 ui.painter().rect_filled(
                                     rect,
                                     6.0,
-                                    p.brand.linear_multiply(0.25 * h),
+                                    crate::theme::lerp(p.bg_secondary_alt, p.brand, 0.32 * h),
                                 );
                             }
                             let ir = egui::Rect::from_center_size(
@@ -1769,9 +1773,102 @@ impl App {
         }
     }
 
+    /// Full-window image viewer.
+    fn lightbox_ui(&mut self, ctx: &egui::Context) {
+        let clicked: Option<(String, String)> = ctx.data_mut(|d| {
+            let id = egui::Id::new("fluxst_lightbox");
+            let v = d.get_temp(id);
+            d.remove::<(String, String)>(id);
+            v
+        });
+        if clicked.is_some() {
+            self.lightbox = clicked;
+        }
+        let Some((url, link)) = self.lightbox.clone() else {
+            return;
+        };
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("lightbox_dim"),
+        ))
+        .rect_filled(screen, 0.0, Color32::from_black_alpha(215));
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(egui::Id::new("fluxst_lightbox_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (full, bg) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let pic = self.images.media_image(&url, 1600);
+                let avail = full.shrink2(Vec2::new(60.0, 70.0));
+                match pic {
+                    Some(pic) => {
+                        let (w, h) = (pic.size[0] as f32, pic.size[1] as f32);
+                        let s = (avail.width() / w).min(avail.height() / h).min(2.0);
+                        let r =
+                            egui::Rect::from_center_size(avail.center(), Vec2::new(w * s, h * s));
+                        egui::Image::new((pic.tex.id(), r.size()))
+                            .rounding(8.0)
+                            .paint_at(ui, r);
+                    }
+                    None => {
+                        ui.put(
+                            egui::Rect::from_center_size(avail.center(), Vec2::splat(40.0)),
+                            egui::Spinner::new().size(32.0),
+                        );
+                    }
+                }
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(full.right() - 260.0, full.top() + 16.0),
+                    Vec2::new(244.0, 40.0),
+                );
+                #[allow(deprecated)]
+                ui.allocate_ui_at_rect(bar, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::icons::button_colored(
+                            ui,
+                            &p,
+                            crate::icons::Icon::Close,
+                            18.0,
+                            "Close (Esc)",
+                            Color32::from_gray(210),
+                            Color32::WHITE,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                        if crate::icons::button_colored(
+                            ui,
+                            &p,
+                            crate::icons::Icon::Link,
+                            18.0,
+                            "Open in browser",
+                            Color32::from_gray(210),
+                            Color32::WHITE,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&link));
+                        }
+                    });
+                });
+                if bg.clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.lightbox = None;
+        }
+    }
+
     fn main_ui(&mut self, ctx: &egui::Context) {
         let p = self.pal;
         self.switcher_ui(ctx);
+        self.lightbox_ui(ctx);
         // files dropped onto the window get attached to the next message
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
@@ -3285,10 +3382,10 @@ fn nav_row(
     let h = crate::anim::hover(ui, resp.id, resp.hovered());
     let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.16);
     if sel > 0.0 {
-        painter.rect_filled(rect, 6.0, p.selected.linear_multiply(sel));
+        painter.rect_filled(rect, 6.0, crate::theme::fade(p.selected, sel));
     }
     if h > 0.0 && !selected {
-        painter.rect_filled(rect, 6.0, p.hover.linear_multiply(h));
+        painter.rect_filled(rect, 6.0, crate::theme::fade(p.hover, h));
     }
     let color = if selected || unread {
         p.text_primary
@@ -3826,7 +3923,7 @@ fn message_list(
             // messages that ping you get a tinted background and a bar on the left
             ui.painter().set(
                 bg,
-                Shape::rect_filled(full, 0.0, p.warning.linear_multiply(0.10)),
+                Shape::rect_filled(full, 0.0, crate::theme::lerp(p.bg_primary, p.warning, 0.09)),
             );
             let bar = egui::Rect::from_min_size(full.min, Vec2::new(2.0, full.height()));
             ui.painter().rect_filled(bar, 0.0, p.warning);
@@ -3839,7 +3936,8 @@ fn message_list(
         );
         let hovered_row = ui.rect_contains_pointer(full) || ui.rect_contains_pointer(bar_rect);
         if hovered_row && !mentions_user(&m.content, v.me_id) {
-            ui.painter().set(bg, Shape::rect_filled(full, 0.0, p.hover));
+            ui.painter()
+                .set(bg, Shape::rect_filled(full, 0.0, p.hover_chat));
         }
         let mine = m.author.id == v.me_id;
         row.response.interact(Sense::click()).context_menu(|ui| {
@@ -3851,7 +3949,7 @@ fn message_list(
                         let h = crate::anim::hover(ui, resp.id, resp.hovered());
                         if h > 0.0 {
                             ui.painter()
-                                .rect_filled(r, 6.0, p.hover.linear_multiply(1.8 * h));
+                                .rect_filled(r, 6.0, crate::theme::fade(p.hover, 1.8 * h));
                         }
                         crate::extras::paint_emoji(ui, v.images, r.shrink(5.0 - 2.0 * h), q);
                         if resp.clicked() {
@@ -3914,7 +4012,7 @@ fn message_list(
                         let h = crate::anim::hover(ui, resp.id, resp.hovered());
                         if h > 0.0 {
                             ui.painter()
-                                .rect_filled(r, 6.0, p.hover.linear_multiply(1.8 * h));
+                                .rect_filled(r, 6.0, crate::theme::fade(p.hover, 1.8 * h));
                         }
                         crate::extras::paint_emoji(ui, v.images, r.shrink(5.0 - 2.0 * h), q);
                         if resp.on_hover_text("React").clicked() {
@@ -3986,7 +4084,7 @@ fn reaction_chip(ui: &mut egui::Ui, p: &Palette, images: &Images, r: &Reaction) 
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let h = crate::anim::hover(ui, resp.id, resp.hovered());
     let fill = if r.me {
-        p.brand.linear_multiply(0.22 + 0.1 * h)
+        crate::theme::lerp(p.bg_primary, p.brand, 0.22 + 0.1 * h)
     } else {
         crate::theme::lerp(p.bg_secondary_alt, p.bg_tertiary, h)
     };
@@ -4055,8 +4153,25 @@ fn media_block(
             );
         }
     }
-    if resp.on_hover_text("Open in browser").clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            7.0,
+            Stroke::new(2.0, crate::theme::fade(p.brand, h)),
+        );
+    }
+    if resp
+        .on_hover_cursor(egui::CursorIcon::ZoomIn)
+        .on_hover_text("Click to view")
+        .clicked()
+    {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("fluxst_lightbox"),
+                (url.to_string(), link.to_string()),
+            )
+        });
     }
     true
 }

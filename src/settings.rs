@@ -208,8 +208,7 @@ impl SettingsState {
 fn section_title(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(
         RichText::new(text)
-            .size(20.0)
-            .strong()
+            .font(crate::fonts::bold(21.0))
             .color(p.text_primary),
     );
     ui.add_space(14.0);
@@ -518,7 +517,7 @@ impl App {
         let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.16);
         if sel > 0.0 {
             ui.painter()
-                .rect_filled(rect, 6.0, p.selected.linear_multiply(sel));
+                .rect_filled(rect, 6.0, crate::theme::fade(p.selected, sel));
             // accent bar slides in on the selected page
             let bar = egui::Rect::from_min_size(
                 rect.left_top() + Vec2::new(0.0, rect.height() * (1.0 - sel) / 2.0 + 6.0),
@@ -528,7 +527,7 @@ impl App {
         }
         if h > 0.0 && !selected {
             ui.painter()
-                .rect_filled(rect, 6.0, p.hover.linear_multiply(h));
+                .rect_filled(rect, 6.0, crate::theme::fade(p.hover, h));
         }
         let color = crate::theme::lerp(p.text_muted, p.text_primary, h.max(sel));
         let icon = match page {

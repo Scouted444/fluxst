@@ -432,7 +432,7 @@ impl App {
                                     if on {
                                         p.selected
                                     } else {
-                                        p.hover.linear_multiply(1.8 * g)
+                                        crate::theme::fade(p.hover, 1.8 * g)
                                     },
                                 );
                             }
@@ -464,7 +464,7 @@ impl App {
                                         ui.painter().rect_filled(
                                             rect,
                                             6.0,
-                                            p.hover.linear_multiply(1.8 * g),
+                                            crate::theme::fade(p.hover, 1.8 * g),
                                         );
                                     }
                                     let inner = rect.shrink(4.0 - 2.5 * g);
@@ -494,7 +494,7 @@ impl App {
                                         ui.painter().rect_filled(
                                             rect,
                                             6.0,
-                                            p.hover.linear_multiply(1.8 * g),
+                                            crate::theme::fade(p.hover, 1.8 * g),
                                         );
                                     }
                                     paint_emoji(
@@ -856,7 +856,7 @@ impl App {
                 let h = crate::anim::hover(ui, resp.id, resp.hovered() || open);
                 if h > 0.0 {
                     ui.painter()
-                        .rect_filled(rect, 6.0, p.hover.linear_multiply(1.6 * h));
+                        .rect_filled(rect, 6.0, crate::theme::fade(p.hover, 1.6 * h));
                 }
                 // the chevron flips when the menu is open
                 let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0));

@@ -403,7 +403,7 @@ pub fn button_colored(
     );
     if h > 0.0 {
         ui.painter()
-            .rect_filled(rect, 6.0, p.hover.linear_multiply(h * 1.6));
+            .rect_filled(rect, 6.0, crate::theme::fade(p.hover, h * 1.6));
     }
     let scale = 1.0 + 0.1 * h - 0.12 * press;
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size * scale));
@@ -428,8 +428,11 @@ pub fn menu_item(ui: &mut egui::Ui, p: &Palette, icon: Icon, text: &str) -> egui
     );
     let h = crate::anim::hover(ui, resp.id, resp.hovered());
     if h > 0.0 {
-        ui.painter()
-            .rect_filled(rect, 4.0, p.brand.linear_multiply(0.85 * h));
+        ui.painter().rect_filled(
+            rect,
+            4.0,
+            crate::theme::lerp(p.bg_secondary_alt, p.brand, 0.85 * h),
+        );
     }
     let fg = lerp(p.text_secondary, Color32::WHITE, h);
     paint(
