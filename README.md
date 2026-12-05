@@ -41,6 +41,8 @@ yourself.
   Up to edit your last message
 - Date dividers, coloured names and a hover toolbar on every message
 - Click an image to view it full-size inside the app
+- Voice messages: record with the mic button, play them back with a waveform player
+- Paste pictures (Ctrl+V) and copied files or videos straight into the message box
 
 ### Why the RAM stays low
 

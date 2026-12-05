@@ -81,6 +81,9 @@ fn apply_reaction(
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤\u{fe0f}", "😂", "😮", "😢", "🔥"];
 
 enum MsgAction {
+    /// play/pause an audio attachment (url, reported length)
+    PlayAudio(String, Option<f32>),
+    SeekAudio(String, f32),
     React(String, String, String, bool),
     Reply(String, String),
     StartEdit(String, String),
@@ -163,6 +166,16 @@ pub struct App {
     jump_bottom: bool,
     /// last channel opened per server ("" = DMs)
     last_channel: HashMap<String, String>,
+    /// voice message being recorded
+    recorder: Option<crate::voice::Recorder>,
+    player: Option<crate::voice::Player>,
+    /// downloaded audio, by URL
+    audio: HashMap<String, std::sync::Arc<Vec<u8>>>,
+    audio_loading: Option<String>,
+    /// what to play once its download finishes: (url, reported length)
+    pending_play: Option<(String, Option<f32>)>,
+    /// when Ctrl/Cmd was last held (for pasting pictures and files)
+    cmd_held_at: f64,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -242,6 +255,12 @@ impl App {
             lightbox: None,
             jump_bottom: false,
             last_channel: HashMap::new(),
+            recorder: None,
+            player: None,
+            audio: HashMap::new(),
+            audio_loading: None,
+            pending_play: None,
+            cmd_held_at: -10.0,
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -816,6 +835,31 @@ impl App {
                 }
                 Ev::Rpc(e) => self.handle_rpc(e),
                 Ev::EmojiNames(names) => self.images.set_names(names),
+                Ev::Audio { url, data } => {
+                    if self.audio_loading.as_deref() == Some(url.as_str()) {
+                        self.audio_loading = None;
+                    }
+                    match data {
+                        Ok(bytes) => {
+                            if self.audio.len() > 12 {
+                                self.audio.clear();
+                            }
+                            self.audio.insert(url.clone(), bytes);
+                            if let Some((want, known)) = self.pending_play.take() {
+                                if want == url {
+                                    self.start_audio(&url, known);
+                                } else {
+                                    self.pending_play = Some((want, known));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.pending_play = None;
+                            self.toast =
+                                Some((format!("Couldn't load audio: {e}"), Instant::now()));
+                        }
+                    }
+                }
                 Ev::AccountOk(msg) => {
                     let kind = self.st.busy.take();
                     self.st.sudo = None;
@@ -1009,6 +1053,193 @@ impl App {
         }
     }
 
+    /// Play a downloaded audio attachment.
+    fn start_audio(&mut self, url: &str, known: Option<f32>) {
+        if self.player.is_none() {
+            match crate::voice::Player::new() {
+                Ok(pl) => self.player = Some(pl),
+                Err(e) => {
+                    self.toast = Some((e, Instant::now()));
+                    return;
+                }
+            }
+        }
+        let Some(bytes) = self.audio.get(url).cloned() else {
+            return;
+        };
+        if let Some(pl) = self.player.as_mut() {
+            if let Err(e) = pl.play(url, bytes, known) {
+                self.toast = Some((format!("{e} Opening it in your browser."), Instant::now()));
+                self.egui_ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+    }
+
+    fn start_recording(&mut self) {
+        if let Some(pl) = self.player.as_mut() {
+            pl.stop();
+        }
+        match crate::voice::Recorder::start() {
+            Ok(r) => self.recorder = Some(r),
+            Err(e) => self.toast = Some((e, Instant::now())),
+        }
+    }
+
+    /// Stop recording; send it or throw it away.
+    fn finish_recording(&mut self, send: bool) {
+        let Some(rec) = self.recorder.take() else {
+            return;
+        };
+        if !send {
+            return;
+        }
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        let clip = match rec.finish() {
+            Ok(c) => c,
+            Err(e) => {
+                self.toast = Some((e, Instant::now()));
+                return;
+            }
+        };
+        let nonce = self.next_nonce();
+        let local = Message {
+            id: format!("local-{nonce}"),
+            channel_id: channel_id.clone(),
+            author: self.me.clone().unwrap_or_default(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            nonce: Some(nonce.clone()),
+            pending: true,
+            flags: 1 << 13,
+            attachments: vec![Attachment {
+                filename: "voice-message.wav".into(),
+                url: String::new(),
+                proxy_url: None,
+                size: 0,
+                content_type: "audio/wav".into(),
+                width: 0,
+                height: 0,
+                duration: Some(clip.duration as f32),
+                waveform: Some(clip.waveform.clone()),
+            }],
+            ..Default::default()
+        };
+        if let Some(entry) = self.messages.get_mut(&channel_id) {
+            entry.list.push_back(local);
+        }
+        self.jump_bottom = true;
+        self.send(Cmd::SendVoice {
+            channel_id,
+            nonce,
+            path: clip.path,
+            duration: clip.duration,
+            waveform: clip.waveform,
+        });
+    }
+
+    /// The message box turns into this while you record a voice message.
+    fn recording_bar(&mut self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        let Some(rec) = self.recorder.as_mut() else {
+            return;
+        };
+        let level = rec.tick();
+        let elapsed = rec.elapsed();
+        let history = rec.history.clone();
+        ui.ctx().request_repaint();
+        if elapsed >= crate::voice::MAX_SECONDS {
+            self.finish_recording(true);
+            return;
+        }
+        let (enter, esc) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let mut cancel = esc;
+        let mut send = enter;
+        let t = ui.input(|i| i.time) as f32;
+        egui::Frame::none()
+            .fill(p.bg_textarea)
+            .rounding(Rounding::same(12.0))
+            .stroke(Stroke::new(
+                1.5,
+                crate::theme::lerp(p.bg_textarea, p.danger, 0.6),
+            ))
+            .inner_margin(Margin::symmetric(12.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if crate::icons::button_colored(
+                        ui,
+                        &p,
+                        crate::icons::Icon::Trash,
+                        18.0,
+                        "Throw away (Esc)",
+                        p.text_muted,
+                        p.danger,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        cancel = true;
+                    }
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    let pulse = 0.5 + 0.5 * (t * 4.0).sin();
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        8.0 + 4.0 * level,
+                        crate::theme::fade(p.danger, 0.25 * pulse),
+                    );
+                    ui.painter().circle_filled(dot.center(), 5.0, p.danger);
+                    ui.label(
+                        RichText::new(clock(elapsed))
+                            .monospace()
+                            .size(14.0)
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if send_button(ui, &p, true)
+                            .on_hover_text("Send voice message (Enter)")
+                            .clicked()
+                        {
+                            send = true;
+                        }
+                        ui.add_space(8.0);
+                        // live waveform, newest on the right
+                        let w = ui.available_width().max(40.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                        let n = (w / 4.0) as usize;
+                        let start = history.len().saturating_sub(n);
+                        for (k, l) in history[start..].iter().enumerate() {
+                            let x = r.right() - (history.len() - start - k) as f32 * 4.0 + 2.0;
+                            let hgt = 3.0 + l * 26.0;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(
+                                    egui::pos2(x, r.center().y),
+                                    Vec2::new(2.5, hgt),
+                                ),
+                                1.25,
+                                p.brand_light,
+                            );
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Recording a voice message. Enter to send, Esc to throw it away.")
+                .size(11.0)
+                .color(p.text_faint),
+        );
+        if cancel {
+            self.finish_recording(false);
+        } else if send {
+            self.finish_recording(true);
+        }
+    }
+
     /// Switch to a server (or Home with `None`) and open the channel you were
     /// last in there, or its first text channel.
     fn select_guild(&mut self, guild: Option<String>) {
@@ -1132,6 +1363,8 @@ impl App {
                     content_type: String::new(),
                     width: 0,
                     height: 0,
+                    duration: None,
+                    waveform: None,
                 })
                 .collect(),
             ..Default::default()
@@ -1554,6 +1787,43 @@ impl App {
             });
         if let Some(id) = open_card {
             self.pr.user_card = Some(id);
+        }
+    }
+
+    /// Ctrl+V with a picture or copied files: attach them. egui only pastes
+    /// text, so we watch for the V key coming back up while Ctrl is held.
+    fn paste_check(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if ctx.input(|i| i.modifiers.command) {
+            self.cmd_held_at = now;
+        }
+        let v_up = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if !v_up || now - self.cmd_held_at > 0.6 || self.settings_open {
+            return;
+        }
+        if self.selected_channel.is_none() {
+            return;
+        }
+        let composer = egui::Id::new("fluxst_message_input");
+        let ok_focus = ctx.memory(|m| m.focused().map(|f| f == composer).unwrap_or(true));
+        if !ok_focus {
+            return;
+        }
+        let files = crate::voice::paste_files();
+        if !files.is_empty() {
+            self.ex.attachments.extend(files);
+            ctx.memory_mut(|m| m.request_focus(composer));
         }
     }
 
@@ -2179,6 +2449,24 @@ impl App {
         self.composer_ui(ctx, &channel_id, &format!("{icon}{title}"));
 
         let mut action: Option<MsgAction> = None;
+        let audio_view = {
+            let mut av = AudioView {
+                loading: self.audio_loading.clone(),
+                ..Default::default()
+            };
+            if let Some(pl) = &self.player {
+                if pl.current.is_some() && !pl.finished() {
+                    av.current = pl.current.clone();
+                    av.paused = pl.is_paused();
+                    av.pos = pl.position();
+                    av.total = pl.total;
+                    if !av.paused {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                }
+            }
+            av
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
                 left: 0.0,
@@ -2232,6 +2520,7 @@ impl App {
                     title: &title,
                     is_dm,
                     dm_user,
+                    audio: audio_view.clone(),
                 };
                 let mut area = egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
@@ -2324,6 +2613,34 @@ impl App {
                 });
             }
             MsgAction::CancelEdit => self.editing = None,
+            MsgAction::PlayAudio(url, _) if url.is_empty() => {}
+            MsgAction::PlayAudio(url, known) => {
+                let current = self.player.as_ref().and_then(|p| p.current.clone());
+                if current.as_deref() == Some(url.as_str()) {
+                    let pl = self.player.as_ref().unwrap();
+                    if pl.finished() {
+                        self.start_audio(&url, known);
+                    } else {
+                        pl.toggle_pause();
+                    }
+                } else if self.audio.contains_key(&url) {
+                    self.start_audio(&url, known);
+                } else {
+                    if let Some(pl) = self.player.as_mut() {
+                        pl.stop();
+                    }
+                    self.audio_loading = Some(url.clone());
+                    self.pending_play = Some((url.clone(), known));
+                    self.send(Cmd::FetchAudio { url });
+                }
+            }
+            MsgAction::SeekAudio(url, secs) => {
+                if let Some(pl) = &self.player {
+                    if pl.current.as_deref() == Some(url.as_str()) {
+                        pl.seek(secs);
+                    }
+                }
+            }
             MsgAction::React(channel_id, message_id, emoji, add) => {
                 // show it straight away; the gateway echo won't double count
                 let (name, id) = match emoji.rsplit_once(':') {
@@ -2937,6 +3254,11 @@ impl App {
                     format!("Message {title}  (Ctrl+Enter to send)")
                 };
                 let mut clicked_send = false;
+                if self.recorder.is_some() {
+                    self.recording_bar(ui);
+                    return;
+                }
+                let mut start_rec = false;
                 let focused = ui.memory(|m| m.has_focus(composer_id));
                 let glow = crate::anim::toggle(ui.ctx(), composer_id.with("glow"), focused, 0.18);
                 let resp = egui::Frame::none()
@@ -2969,7 +3291,19 @@ impl App {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let has_text = !self.composer.trim().is_empty()
                                     || !self.ex.attachments.is_empty();
+                                // with nothing typed, the send button's neighbour is a mic
                                 clicked_send = send_button(ui, &p, has_text).clicked();
+                                if crate::icons::button(
+                                    ui,
+                                    &p,
+                                    crate::icons::Icon::Mic,
+                                    20.0,
+                                    "Record a voice message",
+                                )
+                                .clicked()
+                                {
+                                    start_rec = true;
+                                }
                                 let emoji_btn = crate::icons::button_colored(
                                     ui,
                                     &p,
@@ -3121,6 +3455,9 @@ impl App {
                         .inner
                     })
                     .inner;
+                if start_rec {
+                    self.start_recording();
+                }
                 // Detect Enter after the text box has handled input. The box may have
                 // inserted a newline already; send_message trims it off.
                 let enter = resp.has_focus()
@@ -3251,6 +3588,7 @@ impl eframe::App for App {
         }
         if self.screen == Screen::Main {
             self.shortcuts(ctx);
+            self.paste_check(ctx);
         }
         self.apply_prefs(ctx);
 
@@ -3762,6 +4100,17 @@ struct ListView<'a> {
     is_dm: bool,
     /// the other person in a 1-on-1 DM: (id, avatar hash)
     dm_user: Option<(String, Option<String>)>,
+    audio: AudioView,
+}
+
+/// What the audio player is doing, for drawing voice messages.
+#[derive(Default, Clone)]
+struct AudioView {
+    current: Option<String>,
+    paused: bool,
+    pos: f32,
+    total: f32,
+    loading: Option<String>,
 }
 
 fn message_list(
@@ -4040,6 +4389,13 @@ fn message_list(
                         .on_hover_text("This message was edited");
                 }
                 for a in &m.attachments {
+                    if a.is_audio() {
+                        let voice = m.flags & (1 << 13) != 0;
+                        if let Some(act) = voice_card(ui, p, a, &v.audio, voice) {
+                            action = Some(act);
+                        }
+                        continue;
+                    }
                     // images and GIFs show inline (scaled down); anything else is a file card
                     let shown = a.is_image() && a.size <= 12 * 1024 * 1024 && {
                         let url = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
@@ -4400,6 +4756,167 @@ fn edit_box(
             ));
         }
     });
+}
+
+/// "1:05"
+fn clock(secs: f32) -> String {
+    let s = secs.max(0.0).round() as u32;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A voice message / audio file player: play button, waveform, time.
+fn voice_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    a: &Attachment,
+    au: &AudioView,
+    voice: bool,
+) -> Option<MsgAction> {
+    let mut act = None;
+    let url = a.url.clone();
+    let here = au.current.as_deref() == Some(url.as_str());
+    let loading = au.loading.as_deref() == Some(url.as_str());
+    let playing = here && !au.paused;
+    let total = if here && au.total > 0.0 {
+        au.total
+    } else {
+        a.duration.unwrap_or(0.0)
+    };
+    let pos = if here { au.pos } else { 0.0 };
+    let frac = if total > 0.0 {
+        (pos / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    egui::Frame::none()
+        .fill(p.bg_secondary_alt)
+        .stroke(Stroke::new(1.0, p.border))
+        .rounding(22.0)
+        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+            if !voice {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(truncate(&a.filename, 40))
+                            .font(crate::fonts::bold(12.5))
+                            .color(p.text_secondary),
+                    );
+                });
+            }
+            ui.horizontal(|ui| {
+                // play / pause
+                let (b, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                ui.painter().circle_filled(
+                    b.center(),
+                    16.0 + 1.5 * h,
+                    crate::theme::lerp(p.brand, p.brand_light, 0.2 * h),
+                );
+                if loading {
+                    let t = ui.input(|i| i.time) as f32;
+                    let pts: Vec<egui::Pos2> = (0..=16)
+                        .map(|k| {
+                            let ang = t * 6.0 + k as f32 * 0.3;
+                            b.center() + Vec2::new(ang.cos(), ang.sin()) * 8.0
+                        })
+                        .collect();
+                    ui.painter()
+                        .add(Shape::line(pts, Stroke::new(2.0, Color32::WHITE)));
+                    ui.ctx().request_repaint();
+                } else {
+                    crate::icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            b.center() + Vec2::new(if playing { 0.0 } else { 1.0 }, 0.0),
+                            Vec2::splat(14.0),
+                        ),
+                        if playing {
+                            crate::icons::Icon::Pause
+                        } else {
+                            crate::icons::Icon::Play
+                        },
+                        Color32::WHITE,
+                    );
+                }
+                if resp
+                    .on_hover_text(if playing { "Pause" } else { "Play" })
+                    .clicked()
+                {
+                    act = Some(MsgAction::PlayAudio(url.clone(), a.duration));
+                }
+                ui.add_space(4.0);
+                // waveform bars
+                let bars = 42usize;
+                let (wr, wresp) =
+                    ui.allocate_exact_size(Vec2::new(bars as f32 * 4.0, 34.0), Sense::click());
+                let levels: Vec<f32> = match &a.waveform {
+                    Some(w) if !w.is_empty() => (0..bars)
+                        .map(|i| {
+                            let k = i * w.len() / bars;
+                            let end = ((i + 1) * w.len() / bars).max(k + 1).min(w.len());
+                            w[k..end].iter().map(|x| *x as f32).fold(0.0, f32::max) / 255.0
+                        })
+                        .collect(),
+                    _ => {
+                        // no waveform: a gentle made-up shape so it still looks like audio
+                        let seed = url
+                            .bytes()
+                            .fold(7u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+                        (0..bars)
+                            .map(|i| {
+                                let x = (seed.wrapping_mul(i as u32 + 1) >> 7) % 100;
+                                0.25 + 0.5 * (x as f32 / 100.0)
+                            })
+                            .collect()
+                    }
+                };
+                for (i, l) in levels.iter().enumerate() {
+                    let x = wr.left() + i as f32 * 4.0 + 1.5;
+                    let hgt = (4.0 + l * 26.0).min(30.0);
+                    let played = (i as f32 + 0.5) / bars as f32 <= frac && here;
+                    let col = if played {
+                        p.brand_light
+                    } else {
+                        p.text_faint.linear_multiply(0.8)
+                    };
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(x, wr.center().y),
+                            Vec2::new(2.5, hgt),
+                        ),
+                        1.25,
+                        col,
+                    );
+                }
+                if wresp.clicked() {
+                    if here && total > 0.0 {
+                        if let Some(pt) = wresp.interact_pointer_pos() {
+                            let f = ((pt.x - wr.left()) / wr.width()).clamp(0.0, 1.0);
+                            act = Some(MsgAction::SeekAudio(url.clone(), f * total));
+                        }
+                    } else {
+                        act = Some(MsgAction::PlayAudio(url.clone(), a.duration));
+                    }
+                }
+                ui.add_space(6.0);
+                let time = if here {
+                    format!("{} / {}", clock(pos), clock(total))
+                } else if total > 0.0 {
+                    clock(total)
+                } else {
+                    "--:--".to_string()
+                };
+                ui.label(
+                    RichText::new(time)
+                        .monospace()
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+            });
+        });
+    act
 }
 
 /// A non-image attachment: icon, name, size and a download button.

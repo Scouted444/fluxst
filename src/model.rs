@@ -74,9 +74,27 @@ pub struct Attachment {
     pub content_type: String,
     pub width: u32,
     pub height: u32,
+    /// audio length in seconds (voice messages)
+    pub duration: Option<f32>,
+    /// voice message waveform, one loudness byte per bar
+    pub waveform: Option<Vec<u8>>,
 }
 
 impl Attachment {
+    pub fn is_audio(&self) -> bool {
+        self.content_type.starts_with("audio/")
+            || [
+                ".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".oga",
+            ]
+            .iter()
+            .any(|e| self.filename.to_lowercase().ends_with(e))
+    }
+    pub fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+            || [".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"]
+                .iter()
+                .any(|e| self.filename.to_lowercase().ends_with(e))
+    }
     pub fn is_image(&self) -> bool {
         self.content_type.starts_with("image/")
             || [".png", ".jpg", ".jpeg", ".gif", ".webp"]
@@ -181,6 +199,8 @@ pub struct Message {
     pub content: String,
     pub timestamp: String,
     pub edited: bool,
+    /// message flags (1 << 13 = voice message)
+    pub flags: u64,
     pub attachments: Vec<Attachment>,
     pub embeds: Vec<Embed>,
     pub reply: Option<ReplyPreview>,
@@ -309,6 +329,15 @@ pub fn parse_message(v: &Value) -> Option<Message> {
                         content_type: s(x, "content_type").unwrap_or_default(),
                         width: x.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
                         height: x.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        duration: x
+                            .get("duration")
+                            .or_else(|| x.get("duration_secs"))
+                            .and_then(Value::as_f64)
+                            .map(|d| d as f32),
+                        waveform: s(x, "waveform").and_then(|w| {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD.decode(w).ok()
+                        }),
                     })
                 })
                 .collect()
@@ -368,6 +397,7 @@ pub fn parse_message(v: &Value) -> Option<Message> {
         .unwrap_or_default();
     let content = s(v, "content");
     Some(Message {
+        flags: v.get("flags").and_then(Value::as_u64).unwrap_or(0),
         reactions,
         id,
         channel_id,

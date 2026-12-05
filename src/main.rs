@@ -19,6 +19,7 @@ mod rich;
 mod rpc;
 mod settings;
 mod theme;
+mod voice;
 
 use eframe::egui;
 

@@ -41,6 +41,9 @@ pub enum Icon {
     Copy,
     Pin,
     Bolt,
+    Mic,
+    Play,
+    Pause,
 }
 
 /// A point inside `r`, with x/y given from 0 to 1.
@@ -94,6 +97,32 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::Mic => {
+            let body = Rect::from_center_size(at(r, 0.5, 0.36), Vec2::new(w * 0.3, w * 0.5));
+            painter.rect_stroke(body, w * 0.15, st);
+            line(arc(at(r, 0.5, 0.42), w * 0.27, 0.0, PI, 12));
+            seg(at(r, 0.5, 0.69), at(r, 0.5, 0.86));
+            seg(at(r, 0.36, 0.86), at(r, 0.64, 0.86));
+        }
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![at(r, 0.28, 0.16), at(r, 0.84, 0.5), at(r, 0.28, 0.84)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            painter.rect_filled(
+                Rect::from_min_max(at(r, 0.24, 0.18), at(r, 0.42, 0.82)),
+                w * 0.05,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(at(r, 0.58, 0.18), at(r, 0.76, 0.82)),
+                w * 0.05,
+                color,
+            );
         }
         Icon::Smile => {
             painter.circle_stroke(c, w * 0.4, st);

@@ -1,6 +1,6 @@
 [package]
 name = "fluxst"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 description = "A lightweight native Fluxer client written in Rust - no Electron, no browser engine"
 license = "MIT"
@@ -37,6 +37,14 @@ resvg = { version = "0.45", default-features = false }
 
 # Desktop notifications for DMs and mentions
 notify-rust = "4"
+
+# Voice messages: microphone recording, WAV writing, audio playback
+cpal = "0.15"
+hound = "3.5"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+
+# Pasting pictures and copied files
+arboard = "3.6"
 
 # Misc
 dirs = "5"

@@ -80,6 +80,18 @@ pub enum Cmd {
         reply_to: Option<String>,
         files: Vec<std::path::PathBuf>,
     },
+    /// a recorded voice message (one audio file, no text)
+    SendVoice {
+        channel_id: String,
+        nonce: String,
+        path: std::path::PathBuf,
+        duration: u32,
+        waveform: Vec<u8>,
+    },
+    /// download an audio attachment to play it
+    FetchAudio {
+        url: String,
+    },
     GifSearch {
         query: String,
     },
@@ -273,6 +285,10 @@ pub enum Ev {
     },
     Rpc(crate::rpc::RpcEvent),
     EmojiNames(crate::images::EmojiNames),
+    Audio {
+        url: String,
+        data: Result<std::sync::Arc<Vec<u8>>, String>,
+    },
     Reaction {
         channel_id: String,
         message_id: String,
@@ -789,6 +805,29 @@ fn handle_cmd(
                 });
             });
         }
+        Cmd::FetchAudio { url } => {
+            let (http, out) = (http.clone(), out.clone());
+            tokio::spawn(async move {
+                let data = async {
+                    let r = http
+                        .get(&url)
+                        .timeout(Duration::from_secs(60))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !r.status().is_success() {
+                        return Err(format!("HTTP {}", r.status()));
+                    }
+                    let b = r.bytes().await.map_err(|e| e.to_string())?;
+                    if b.len() > 40 * 1024 * 1024 {
+                        return Err("That file is too big to play here.".to_string());
+                    }
+                    Ok(std::sync::Arc::new(b.to_vec()))
+                }
+                .await;
+                out.send(Ev::Audio { url, data });
+            });
+        }
         Cmd::FetchEmojiNames => {
             let (http, out) = (http.clone(), out.clone());
             tokio::spawn(async move {
@@ -969,7 +1008,48 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
             reply_to,
             files,
         } => {
-            let result = send_files(&api, &channel_id, &content, &nonce, reply_to, &files).await;
+            let result =
+                send_files(&api, &channel_id, &content, &nonce, reply_to, &files, None).await;
+            match result {
+                Ok(v) => match parse_message(&v) {
+                    Some(mut m) => {
+                        m.nonce = Some(nonce);
+                        out.send(Ev::MessageNew(m));
+                    }
+                    None => out.send(Ev::SendOk { channel_id, nonce }),
+                },
+                Err(error) => out.send(Ev::SendFailed {
+                    channel_id,
+                    nonce,
+                    error,
+                }),
+            }
+        }
+        Cmd::SendVoice {
+            channel_id,
+            nonce,
+            path,
+            duration,
+            waveform,
+        } => {
+            use base64::Engine;
+            let wf = base64::engine::general_purpose::STANDARD.encode(&waveform);
+            let files = vec![path.clone()];
+            let mut result = send_files(
+                &api,
+                &channel_id,
+                "",
+                &nonce,
+                None,
+                &files,
+                Some((duration, wf)),
+            )
+            .await;
+            // if this server doesn't take voice messages, send it as a normal audio file
+            if result.is_err() {
+                result = send_files(&api, &channel_id, "", &nonce, None, &files, None).await;
+            }
+            let _ = tokio::fs::remove_file(&path).await;
             match result {
                 Ok(v) => match parse_message(&v) {
                     Some(mut m) => {
@@ -1265,7 +1345,12 @@ fn mime_for(name: &str) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
         "txt" | "log" | "md" => "text/plain",
         "pdf" => "application/pdf",
         "zip" => "application/zip",
@@ -1280,6 +1365,7 @@ async fn send_files(
     nonce: &str,
     reply_to: Option<String>,
     files: &[std::path::PathBuf],
+    voice: Option<(u32, String)>,
 ) -> Result<Value, String> {
     use reqwest::multipart::{Form, Part};
     let mut attachments = Vec::new();
@@ -1306,9 +1392,17 @@ async fn send_files(
             .mime_str(mime)
             .map_err(|e| e.to_string())?;
         form = form.part(format!("files[{i}]"), part);
-        attachments.push(json!({ "id": i, "filename": name, "content_type": mime }));
+        let mut a = json!({ "id": i, "filename": name, "content_type": mime });
+        if let Some((duration, waveform)) = &voice {
+            a["duration"] = json!(duration);
+            a["waveform"] = json!(waveform);
+        }
+        attachments.push(a);
     }
     let mut payload = Map::new();
+    if voice.is_some() {
+        payload.insert("flags".into(), json!(1u64 << 13));
+    }
     if !content.is_empty() {
         payload.insert("content".into(), Value::String(content.to_string()));
     }

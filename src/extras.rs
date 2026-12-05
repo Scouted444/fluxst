@@ -60,6 +60,8 @@ pub struct Extras {
     pub invite_busy: bool,
     pub new_channel: Option<String>,
     pub server_menu: bool,
+    /// thumbnails of attached pictures
+    pub thumbs: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
 }
 
 impl Extras {
@@ -246,37 +248,128 @@ impl App {
             return;
         }
         let p = self.pal;
+        // small previews for pictures you've attached or pasted
+        for path in &self.ex.attachments {
+            if self.ex.thumbs.contains_key(path) {
+                continue;
+            }
+            let lower = path.to_string_lossy().to_lowercase();
+            let is_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+                .iter()
+                .any(|e| lower.ends_with(e));
+            let tex = if is_img {
+                image::open(path).ok().map(|img| {
+                    let t = img.thumbnail(160, 160).to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [t.width() as usize, t.height() as usize],
+                        t.as_raw(),
+                    );
+                    ui.ctx().load_texture(
+                        format!("attach-{}", path.display()),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+            } else {
+                None
+            };
+            self.ex.thumbs.insert(path.clone(), tex);
+        }
         let mut remove = None;
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             for (i, path) in self.ex.attachments.iter().enumerate() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                egui::Frame::none()
-                    .fill(p.bg_secondary_alt)
-                    .rounding(6.0)
-                    .inner_margin(Margin::symmetric(8.0, 4.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            crate::icons::paint(
-                                ui.painter(),
-                                r,
-                                crate::icons::Icon::File,
-                                p.text_muted,
-                            );
-                            ui.label(RichText::new(name).color(p.text_primary));
-                            if crate::icons::button(
-                                ui,
-                                &p,
-                                crate::icons::Icon::Close,
-                                10.0,
-                                "Remove",
-                            )
-                            .clicked()
-                            {
-                                remove = Some(i);
-                            }
-                        });
-                    });
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(150.0, 132.0), Sense::hover());
+                let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                let rect = rect.translate(Vec2::new(0.0, -2.0 * h));
+                ui.painter().rect(
+                    rect,
+                    10.0,
+                    p.bg_secondary_alt,
+                    egui::Stroke::new(1.0, crate::theme::lerp(p.border, p.brand, 0.6 * h)),
+                );
+                let preview = egui::Rect::from_min_size(
+                    rect.min + Vec2::new(8.0, 8.0),
+                    Vec2::new(rect.width() - 16.0, 84.0),
+                );
+                ui.painter().rect_filled(preview, 6.0, p.bg_tertiary);
+                match self.ex.thumbs.get(path).cloned().flatten() {
+                    Some(tex) => {
+                        let ts = tex.size_vec2();
+                        let sc = (preview.width() / ts.x).min(preview.height() / ts.y);
+                        let r = egui::Rect::from_center_size(preview.center(), ts * sc);
+                        egui::Image::new((tex.id(), r.size()))
+                            .rounding(6.0)
+                            .paint_at(ui, r);
+                    }
+                    None => {
+                        let lower = name.to_lowercase();
+                        let icon = if [".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"]
+                            .iter()
+                            .any(|e| lower.ends_with(e))
+                        {
+                            crate::icons::Icon::Play
+                        } else if [".mp3", ".wav", ".ogg", ".m4a", ".flac", ".opus"]
+                            .iter()
+                            .any(|e| lower.ends_with(e))
+                        {
+                            crate::icons::Icon::Mic
+                        } else {
+                            crate::icons::Icon::File
+                        };
+                        crate::icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(preview.center(), Vec2::splat(34.0)),
+                            icon,
+                            p.brand_light,
+                        );
+                    }
+                }
+                ui.painter().text(
+                    egui::pos2(rect.left() + 10.0, preview.bottom() + 12.0),
+                    Align2::LEFT_CENTER,
+                    crate::model::truncate(name, 18),
+                    crate::fonts::bold(12.5),
+                    p.text_primary,
+                );
+                let sz = match size {
+                    0 => String::new(),
+                    b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+                    b => format!("{:.1} MB", b as f64 / 1_048_576.0),
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 10.0, preview.bottom() + 28.0),
+                    Align2::LEFT_CENTER,
+                    sz,
+                    FontId::proportional(11.0),
+                    p.text_faint,
+                );
+                // remove button in the corner
+                let x = egui::Rect::from_center_size(
+                    rect.right_top() + Vec2::new(-14.0, 14.0),
+                    Vec2::splat(22.0),
+                );
+                let xr = ui.interact(x, resp.id.with("x"), Sense::click());
+                let xh = crate::anim::hover(ui, xr.id, xr.hovered());
+                if h > 0.05 || xh > 0.0 {
+                    ui.painter().circle_filled(
+                        x.center(),
+                        11.0,
+                        crate::theme::lerp(p.bg_header, p.danger, xh),
+                    );
+                    crate::icons::paint(
+                        ui.painter(),
+                        x.shrink(6.0),
+                        crate::icons::Icon::Close,
+                        Color32::WHITE,
+                    );
+                }
+                if xr.on_hover_text("Remove").clicked() {
+                    remove = Some(i);
+                }
             }
         });
         if let Some(i) = remove {
