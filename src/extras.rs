@@ -60,6 +60,8 @@ pub struct Extras {
     pub invite_busy: bool,
     pub new_channel: Option<String>,
     pub server_menu: bool,
+    /// GIFs you've sent: share link -> (animated preview url, width, height)
+    pub gif_previews: std::collections::HashMap<String, (String, u32, u32)>,
     /// thumbnails of attached pictures
     pub thumbs: std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
 }
@@ -435,21 +437,44 @@ impl App {
                                     let size =
                                         Vec2::new(col_w, (col_w * aspect).clamp(60.0, 260.0));
                                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                                    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                                    let shown = rect.expand(2.0 * h);
                                     match self.images.media_image(&g.preview, 220) {
                                         Some(pic) => {
-                                            egui::Image::new((pic.tex.id(), size))
-                                                .rounding(6.0)
-                                                .paint_at(ui, rect);
+                                            let a = if crate::anim::enabled() {
+                                                crate::anim::ease(pic.age / 0.25)
+                                            } else {
+                                                1.0
+                                            };
+                                            ui.painter().rect_filled(rect, 8.0, p.bg_tertiary);
+                                            egui::Image::new((pic.tex.id(), shown.size()))
+                                                .rounding(8.0)
+                                                .tint(Color32::WHITE.gamma_multiply(a))
+                                                .paint_at(ui, shown);
                                         }
                                         None => {
-                                            ui.painter().rect_filled(rect, 6.0, p.bg_tertiary);
+                                            let t = ui.input(|i| i.time) as f32;
+                                            let pulse =
+                                                0.5 + 0.5 * (t * 3.0 + i as f32 * 0.7).sin();
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                8.0,
+                                                crate::theme::lerp(
+                                                    p.bg_tertiary,
+                                                    p.bg_header,
+                                                    pulse * 0.6,
+                                                ),
+                                            );
+                                            ui.ctx().request_repaint_after(
+                                                std::time::Duration::from_millis(33),
+                                            );
                                         }
                                     }
-                                    if resp.hovered() {
+                                    if h > 0.0 {
                                         ui.painter().rect_stroke(
-                                            rect,
-                                            6.0,
-                                            Stroke::new(2.0, p.brand),
+                                            shown,
+                                            8.0,
+                                            Stroke::new(2.0, crate::theme::fade(p.brand, h)),
                                         );
                                     }
                                     if resp.on_hover_text(&g.title).clicked() {
@@ -470,6 +495,9 @@ impl App {
         }
         if let Some(g) = send {
             self.ex.gif_open = false;
+            self.ex
+                .gif_previews
+                .insert(g.share_url.clone(), (g.preview.clone(), g.width, g.height));
             self.send_text(g.share_url.clone());
             if !g.slug.is_empty() {
                 self.send(Cmd::GifShared {

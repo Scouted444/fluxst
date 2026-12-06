@@ -4,10 +4,13 @@ use crate::images::RawFrame;
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
 use std::io::Cursor;
 
-/// Most frames kept from one animation.
-const MAX_FRAMES: usize = 60;
-/// Most decoded bytes kept from one animation (~6 MB).
-const MAX_ANIM_BYTES: usize = 6 * 1024 * 1024;
+/// Most frames kept from one animation (plenty for any real GIF).
+const MAX_FRAMES: usize = 3000;
+/// Decoded bytes allowed for one animation. Long GIFs are scaled down to fit
+/// instead of being cut short, so they always play all the way through.
+const MAX_ANIM_BYTES: usize = 40 * 1024 * 1024;
+/// Never shrink animations below this size.
+const MIN_PX: u32 = 120;
 
 pub fn decode(bytes: &[u8], url: &str, px: u32, animate: bool) -> Option<Vec<RawFrame>> {
     if looks_like_svg(bytes, url) {
@@ -46,29 +49,61 @@ fn raw(img: RgbaImage, delay_ms: u32) -> RawFrame {
 }
 
 fn frames(iter: image::Frames<'_>, px: u32) -> Option<Vec<RawFrame>> {
-    let mut out = Vec::new();
-    let mut bytes = 0;
+    let mut out: Vec<RawFrame> = Vec::new();
+    let mut bytes = 0usize;
+    let mut cur_px = px;
     for frame in iter.take(MAX_FRAMES) {
         let Ok(frame) = frame else { break };
         let (n, d) = frame.delay().numer_denom_ms();
-        let delay = if d == 0 { 100 } else { n / d.max(1) };
+        let ms = if d == 0 { 100 } else { n / d.max(1) };
+        // like browsers: "as fast as possible" delays play at 10 fps
+        let delay = if ms <= 10 { 100 } else { ms };
         let buf = frame.into_buffer();
-        let (w, h) = fit(buf.width(), buf.height(), px);
-        let small = if (w, h) == (buf.width(), buf.height()) {
-            buf
-        } else {
-            image::imageops::thumbnail(&buf, w, h)
-        };
+        let small = shrink(buf, cur_px);
         bytes += small.as_raw().len();
         out.push(raw(small, delay));
+        // too big? scale everything so far down a notch and carry on
+        while bytes > MAX_ANIM_BYTES && cur_px > MIN_PX {
+            cur_px = ((cur_px as f32 * 0.8) as u32).max(MIN_PX);
+            bytes = 0;
+            for f in out.iter_mut() {
+                if let Some(img) =
+                    RgbaImage::from_raw(f.0[0] as u32, f.0[1] as u32, std::mem::take(&mut f.1))
+                {
+                    let img = shrink(img, cur_px);
+                    f.0 = [img.width() as usize, img.height() as usize];
+                    f.1 = img.into_raw();
+                }
+                bytes += f.1.len();
+            }
+        }
+        // still too big at the smallest size: keep every other frame (same timing)
         if bytes > MAX_ANIM_BYTES {
-            break;
+            let mut kept: Vec<RawFrame> = Vec::with_capacity(out.len() / 2 + 1);
+            let mut it = out.into_iter();
+            while let Some(mut a) = it.next() {
+                if let Some(b) = it.next() {
+                    a.2 += b.2;
+                }
+                kept.push(a);
+            }
+            out = kept;
+            bytes = out.iter().map(|f| f.1.len()).sum();
         }
     }
     if out.is_empty() {
         None
     } else {
         Some(out)
+    }
+}
+
+fn shrink(img: RgbaImage, px: u32) -> RgbaImage {
+    let (w, h) = fit(img.width(), img.height(), px);
+    if (w, h) == (img.width(), img.height()) {
+        img
+    } else {
+        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
     }
 }
 

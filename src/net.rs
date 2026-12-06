@@ -1367,7 +1367,7 @@ async fn fetch_image(
 ) {
     let _permit = sem.acquire_owned().await.ok();
     // Skip anything huge rather than spend memory decoding it.
-    const MAX_DOWNLOAD: usize = 12 * 1024 * 1024;
+    const MAX_DOWNLOAD: usize = 30 * 1024 * 1024;
     let bytes = match http.get(&w.url).send().await {
         Ok(r) if r.status().is_success() => {
             let too_big = r

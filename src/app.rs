@@ -2734,6 +2734,7 @@ impl App {
                     is_dm,
                     dm_user,
                     audio: audio_view.clone(),
+                    gif_previews: &self.ex.gif_previews,
                 };
                 let mut area = egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
@@ -4362,6 +4363,7 @@ struct ListView<'a> {
     /// the other person in a 1-on-1 DM: (id, avatar hash)
     dm_user: Option<(String, Option<String>)>,
     audio: AudioView,
+    gif_previews: &'a HashMap<String, (String, u32, u32)>,
 }
 
 /// What the audio player is doing, for drawing voice messages.
@@ -4634,9 +4636,27 @@ fn message_list(
                         }
                     });
                 }
+                // a message that's only a GIF/image link shows the picture, not the link
+                let link = m.content.trim();
+                let link_only = !link.is_empty()
+                    && !link.contains(char::is_whitespace)
+                    && (link.starts_with("https://") || link.starts_with("http://"));
+                let media_embed = m
+                    .embeds
+                    .iter()
+                    .any(|e| matches!(e.kind.as_str(), "gifv" | "image") && e.image.is_some());
+                let local_gif = if link_only && !media_embed {
+                    v.gif_previews.get(link).cloned()
+                } else {
+                    None
+                };
+                let hide_text = link_only && (media_embed || local_gif.is_some());
+                if let Some((url, w, h)) = &local_gif {
+                    media_block(ui, v.images, url, link, *w, *h, p);
+                }
                 if is_editing {
                     edit_box(ui, p, channel_id, m, edit_text, &mut action);
-                } else if !m.content.is_empty() {
+                } else if !m.content.is_empty() && !hide_text {
                     let rc = crate::rich::RichCtx {
                         pal: p,
                         users: v.users,
@@ -5535,28 +5555,73 @@ fn media_block(
     let scale = (max_w / iw).min(max_h / ih).min(1.0);
     let size = Vec2::new((iw * scale).max(16.0), (ih * scale).max(16.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+    // grows a touch on hover
+    let shown = rect.expand(2.0 * h);
+    let mut animated = false;
     match pic {
         Some(pic) => {
-            egui::Image::new((pic.tex.id(), size))
-                .rounding(6.0)
-                .paint_at(ui, rect);
+            animated = pic.animated;
+            // fade in once it arrives
+            let a = if crate::anim::enabled() {
+                crate::anim::ease(pic.age / 0.25)
+            } else {
+                1.0
+            };
+            if a < 1.0 {
+                ui.painter().rect_filled(rect, 8.0, p.bg_secondary_alt);
+            }
+            egui::Image::new((pic.tex.id(), shown.size()))
+                .rounding(8.0)
+                .tint(Color32::WHITE.gamma_multiply(a))
+                .paint_at(ui, shown);
         }
         None => {
-            ui.painter().rect_filled(rect, 6.0, p.bg_secondary);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Loading…",
-                FontId::proportional(12.0),
+            // shimmering placeholder while it downloads
+            let t = ui.input(|i| i.time) as f32;
+            ui.painter().rect_filled(rect, 8.0, p.bg_secondary_alt);
+            let band = ((t * 0.9) % 1.6) - 0.3;
+            let x = rect.left() + rect.width() * band;
+            let sheen = egui::Rect::from_min_max(
+                egui::pos2((x - 50.0).max(rect.left()), rect.top()),
+                egui::pos2((x + 50.0).min(rect.right()), rect.bottom()),
+            );
+            if sheen.width() > 0.0 {
+                ui.painter().rect_filled(
+                    sheen,
+                    8.0,
+                    crate::theme::lerp(p.bg_secondary_alt, p.bg_tertiary, 0.6),
+                );
+            }
+            crate::icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(rect.center(), Vec2::splat(28.0)),
+                crate::icons::Icon::Image,
                 p.text_faint,
             );
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
     }
-    let h = crate::anim::hover(ui, resp.id, resp.hovered());
+    if animated {
+        // little GIF tag in the corner
+        let tag = egui::Rect::from_min_size(shown.min + Vec2::new(8.0, 8.0), Vec2::new(34.0, 18.0));
+        ui.painter().rect_filled(
+            tag,
+            5.0,
+            Color32::from_black_alpha((110.0 + 60.0 * h) as u8),
+        );
+        ui.painter().text(
+            tag.center(),
+            Align2::CENTER_CENTER,
+            "GIF",
+            crate::fonts::bold(11.0),
+            Color32::WHITE,
+        );
+    }
     if h > 0.0 {
         ui.painter().rect_stroke(
-            rect.expand(1.0),
-            7.0,
+            shown.expand(1.0),
+            9.0,
             Stroke::new(2.0, crate::theme::fade(p.brand, h)),
         );
     }

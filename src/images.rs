@@ -22,7 +22,7 @@ pub enum EmojiLook {
 }
 
 /// Total decoded pixel memory allowed in the cache.
-const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// One decoded frame: size, RGBA pixels, delay in milliseconds.
 pub type RawFrame = ([usize; 2], Vec<u8>, u32);
@@ -32,6 +32,8 @@ struct Anim {
     total: f64,
     size: [usize; 2],
     bytes: usize,
+    /// when it finished loading (ui time), so GIFs start at their first frame
+    loaded_at: f64,
 }
 
 enum Slot {
@@ -53,6 +55,9 @@ pub struct Wanted {
 pub struct Pic {
     pub tex: TextureHandle,
     pub size: [usize; 2],
+    /// seconds since it finished loading (for fade-ins)
+    pub age: f32,
+    pub animated: bool,
 }
 
 #[derive(Default)]
@@ -265,19 +270,28 @@ impl Images {
     }
 
     fn current(&self, a: &Anim) -> Pic {
+        let age = (self.time - a.loaded_at).max(0.0) as f32;
+        if age < 0.3 {
+            // keep repainting during the fade-in
+            self.animating.set(true);
+        }
         if a.frames.len() == 1 || a.total <= 0.0 {
             return Pic {
                 tex: a.frames[0].0.clone(),
                 size: a.size,
+                age,
+                animated: false,
             };
         }
         self.animating.set(true);
-        let mut t = self.time % a.total;
+        let mut t = (self.time - a.loaded_at).max(0.0) % a.total;
         for (tex, delay) in &a.frames {
             if t < *delay {
                 return Pic {
                     tex: tex.clone(),
                     size: a.size,
+                    age,
+                    animated: true,
                 };
             }
             t -= delay;
@@ -285,6 +299,8 @@ impl Images {
         Pic {
             tex: a.frames[0].0.clone(),
             size: a.size,
+            age,
+            animated: true,
         }
     }
 
@@ -323,6 +339,7 @@ impl Images {
                 total,
                 size,
                 bytes,
+                loaded_at: self.time,
             }),
         );
         self.used.set(self.used.get() + bytes);
