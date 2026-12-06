@@ -17,8 +17,9 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 10] = [
+const SCENES: [&str; 11] = [
     "chat-dark",
+    "profile-card",
     "voice-channel",
     "emoji-picker",
     "switcher",
@@ -330,7 +331,13 @@ impl App {
                 self.ex.emoji_open = true;
             }
             "switcher" => self.switcher = Some(("gen".into(), 0)),
+            "profile-card" => {
+                self.ex.attachments.clear();
+                self.pr.card_anchor = Some(("101".into(), egui::pos2(700.0, 300.0)));
+                self.pr.user_card = Some("101".into());
+            }
             "voice-channel" => {
+                self.pr.user_card = None;
                 self.ex.attachments.clear();
                 self.selected_channel = Some("311".into());
             }

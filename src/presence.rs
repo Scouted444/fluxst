@@ -33,6 +33,12 @@ pub struct PresenceState {
     published: Option<String>,
     last_publish: Option<Instant>,
     pub user_card: Option<String>,
+    /// where the profile pop-out opens (next to what you clicked)
+    pub card_anchor: Option<(String, egui::Pos2)>,
+    /// the "Message @name" box on the pop-out
+    pub card_msg: String,
+    /// text to send once the DM with this user opens: (user id, text)
+    pub pending_dm: Option<(String, String)>,
 }
 
 fn now_ms() -> i64 {
@@ -299,90 +305,368 @@ impl App {
     /// Profile popup for a user (opened by clicking a name or avatar).
     pub(crate) fn user_card_window(&mut self, ctx: &egui::Context) {
         let Some(user_id) = self.pr.user_card.clone() else {
+            self.pr.card_anchor = None;
             return;
         };
         let p = self.pal;
         let user = self.users.get(&user_id).cloned().unwrap_or_default();
-        let mut open = true;
-        let mut dm = false;
-        egui::Window::new("profile")
-            .id(egui::Id::new("user_card"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(300.0, 0.0))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(p.bg_secondary)
-                    .inner_margin(Margin::same(14.0))
-                    .stroke(Stroke::new(1.0, p.border)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                    let tex = self.images.user(&user.id, user.avatar.as_deref(), 128);
-                    paint_avatar(ui, rect, &user.id, user.name(), tex.as_ref());
-                    let status = self
-                        .pr
-                        .presences
-                        .get(&user_id)
-                        .and_then(|(s, _)| s.clone())
-                        .or_else(|| {
-                            (self.me.as_ref().map(|m| &m.id) == Some(&user_id))
-                                .then(|| self.status.clone())
-                        })
-                        .unwrap_or_else(|| "offline".into());
-                    let dot = rect.right_bottom() - Vec2::splat(8.0);
-                    ui.painter().circle_filled(dot, 9.0, p.bg_secondary);
-                    ui.painter()
-                        .circle_filled(dot, 6.5, p.status_color(&status));
-                    ui.vertical(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(user.name())
-                                .size(18.0)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.label(RichText::new(format!("@{}", user.username)).color(p.text_muted));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if crate::icons::button(ui, &p, crate::icons::Icon::Close, 10.0, "Close")
-                            .clicked()
-                        {
-                            open = false;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                match self.rich_for(&user_id) {
-                    Some(rich) => self.activity_card(ui, &rich),
-                    None => {
-                        if let Some(text) = self.activity_line(&user_id) {
-                            ui.label(RichText::new(text).color(p.text_secondary));
-                        }
-                    }
-                }
-                let is_me = self.me.as_ref().map(|m| m.id == user_id).unwrap_or(false);
-                if !is_me {
-                    ui.add_space(8.0);
-                    if primary_button(ui, &p, "Message", true).clicked() {
-                        dm = true;
-                    }
-                }
-            });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            open = false;
+        let is_me = self.me.as_ref().map(|m| m.id == user_id).unwrap_or(false);
+        let screen = ctx.screen_rect();
+
+        // open next to whatever was clicked (the pointer), like Discord's pop-outs
+        let fresh = self
+            .pr
+            .card_anchor
+            .as_ref()
+            .map(|(id, _)| id != &user_id)
+            .unwrap_or(true);
+        if fresh {
+            let at = ctx
+                .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                .unwrap_or(screen.center());
+            self.pr.card_anchor = Some((user_id.clone(), at));
+            self.pr.card_msg.clear();
         }
-        if dm {
+        let anchor = self
+            .pr
+            .card_anchor
+            .as_ref()
+            .map(|(_, a)| *a)
+            .unwrap_or(screen.center());
+        const W: f32 = 340.0;
+        let est_h = 420.0;
+        let x = if anchor.x + 16.0 + W < screen.right() - 8.0 {
+            anchor.x + 16.0
+        } else {
+            (anchor.x - 16.0 - W).max(screen.left() + 8.0)
+        };
+        let y = (anchor.y - 60.0).clamp(
+            screen.top() + 8.0,
+            (screen.bottom() - est_h - 8.0).max(screen.top() + 8.0),
+        );
+        let appear = crate::anim::toggle(ctx, egui::Id::new(("card_in", &user_id)), true, 0.14);
+
+        let status = if is_me {
+            self.status.clone()
+        } else {
+            self.pr
+                .presences
+                .get(&user_id)
+                .and_then(|(s, _)| s.clone())
+                .unwrap_or_else(|| "offline".into())
+        };
+        let custom = self.pr.presences.get(&user_id).and_then(|(_, c)| c.clone());
+        let rich = self.rich_for(&user_id);
+        let activity = self.activity_line(&user_id);
+        let account = if is_me { self.st.account.clone() } else { None };
+        let mut close = false;
+        let mut dm_text: Option<String> = None;
+        let mut edit_profile = false;
+        let mut note = self
+            .cfg
+            .prefs
+            .notes
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default();
+        let note_before = note.clone();
+
+        let area = egui::Area::new(egui::Id::new("fluxst_user_card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y + 8.0 * (1.0 - appear)))
+            .show(ctx, |ui| {
+                ui.set_opacity(appear);
+                egui::Frame::none()
+                    .fill(p.bg_secondary)
+                    .rounding(12.0)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 30.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(130),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(W);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        // banner in the person's colour
+                        let (banner, _) =
+                            ui.allocate_exact_size(Vec2::new(W, 110.0), Sense::hover());
+                        let base = crate::app::id_color(&user.id);
+                        let top = crate::theme::lerp(base, egui::Color32::BLACK, 0.15);
+                        let bottom = crate::theme::lerp(base, egui::Color32::BLACK, 0.45);
+                        let mut mesh = egui::Mesh::default();
+                        mesh.colored_vertex(banner.left_top(), top);
+                        mesh.colored_vertex(banner.right_top(), top);
+                        mesh.colored_vertex(banner.left_bottom(), bottom);
+                        mesh.colored_vertex(banner.right_bottom(), bottom);
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(1, 3, 2);
+                        // round the top corners by painting the mesh inside a rounded clip
+                        ui.painter().rect_filled(
+                            banner,
+                            Rounding {
+                                nw: 12.0,
+                                ne: 12.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            },
+                            top,
+                        );
+                        ui.painter()
+                            .with_clip_rect(
+                                banner
+                                    .shrink2(Vec2::new(0.0, 6.0))
+                                    .translate(Vec2::new(0.0, 6.0)),
+                            )
+                            .add(egui::Shape::mesh(mesh));
+                        // close
+                        let cr = egui::Rect::from_center_size(
+                            banner.right_top() + Vec2::new(-20.0, 20.0),
+                            Vec2::splat(26.0),
+                        );
+                        let cresp = ui.interact(cr, egui::Id::new("card_close"), Sense::click());
+                        let ch = crate::anim::hover(ui, cresp.id, cresp.hovered());
+                        ui.painter().circle_filled(
+                            cr.center(),
+                            13.0,
+                            egui::Color32::from_black_alpha((90.0 + 60.0 * ch) as u8),
+                        );
+                        crate::icons::paint(
+                            ui.painter(),
+                            cr.shrink(8.0),
+                            crate::icons::Icon::Close,
+                            egui::Color32::WHITE,
+                        );
+                        if cresp.clicked() {
+                            close = true;
+                        }
+                        // avatar overlapping the banner, ringed in the card colour
+                        let av_c = egui::pos2(banner.left() + 62.0, banner.bottom());
+                        ui.painter().circle_filled(av_c, 48.0, p.bg_secondary);
+                        let av = egui::Rect::from_center_size(av_c, Vec2::splat(84.0));
+                        let tex = self.images.user(&user.id, user.avatar.as_deref(), 128);
+                        paint_avatar(ui, av, &user.id, user.name(), tex.as_ref());
+                        let dot = av_c + Vec2::new(30.0, 30.0);
+                        ui.painter().circle_filled(dot, 13.0, p.bg_secondary);
+                        ui.painter()
+                            .circle_filled(dot, 8.5, p.status_color(&status));
+                        // custom status bubble next to the avatar
+                        if let Some(c) = custom
+                            .as_ref()
+                            .filter(|c| !c.is_empty())
+                            .filter(|_| rich.is_none())
+                        {
+                            let g = ui.painter().layout(
+                                crate::model::truncate(c, 60),
+                                egui::FontId::proportional(13.0),
+                                p.text_secondary,
+                                W - 140.0 - 24.0,
+                            );
+                            let bubble = egui::Rect::from_min_size(
+                                egui::pos2(banner.left() + 124.0, banner.bottom() + 10.0),
+                                g.size() + Vec2::new(20.0, 14.0),
+                            );
+                            ui.painter().rect_filled(bubble, 10.0, p.bg_tertiary);
+                            ui.painter().circle_filled(
+                                bubble.left_top() + Vec2::new(2.0, 10.0),
+                                4.0,
+                                p.bg_tertiary,
+                            );
+                            ui.painter().galley(
+                                bubble.min + Vec2::new(10.0, 7.0),
+                                g,
+                                p.text_secondary,
+                            );
+                        }
+                        ui.add_space(56.0);
+
+                        egui::Frame::none()
+                            .inner_margin(Margin {
+                                left: 16.0,
+                                right: 16.0,
+                                top: 0.0,
+                                bottom: 16.0,
+                            })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(
+                                    RichText::new(user.name())
+                                        .font(crate::fonts::bold(21.0))
+                                        .color(p.text_primary),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&user.username)
+                                            .size(14.0)
+                                            .color(p.text_secondary),
+                                    );
+                                    if let Some(a) =
+                                        account.as_ref().filter(|a| !a.pronouns.is_empty())
+                                    {
+                                        ui.label(RichText::new("•").color(p.text_faint));
+                                        ui.label(
+                                            RichText::new(&a.pronouns)
+                                                .size(14.0)
+                                                .color(p.text_secondary),
+                                        );
+                                    }
+                                });
+                                ui.add_space(10.0);
+
+                                // inner panel, like Discord's profile body
+                                egui::Frame::none()
+                                    .fill(p.bg_secondary_alt)
+                                    .rounding(8.0)
+                                    .inner_margin(Margin::same(12.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        let section = |ui: &mut egui::Ui, t: &str| {
+                                            ui.label(
+                                                RichText::new(t)
+                                                    .font(crate::fonts::bold(11.5))
+                                                    .color(p.text_primary),
+                                            );
+                                        };
+                                        if let Some(a) =
+                                            account.as_ref().filter(|a| !a.bio.is_empty())
+                                        {
+                                            section(ui, "ABOUT ME");
+                                            ui.label(
+                                                RichText::new(&a.bio)
+                                                    .size(13.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                            ui.add_space(6.0);
+                                        }
+                                        match &rich {
+                                            Some(r) => {
+                                                section(ui, "PLAYING");
+                                                self.activity_card(ui, r);
+                                                ui.add_space(6.0);
+                                            }
+                                            None => {
+                                                if let Some(a) =
+                                                    activity.as_ref().filter(|_| custom.is_none())
+                                                {
+                                                    section(ui, "STATUS");
+                                                    ui.label(
+                                                        RichText::new(a)
+                                                            .size(13.5)
+                                                            .color(p.text_secondary),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                }
+                                            }
+                                        }
+                                        section(ui, "STATUS");
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(10.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                r.center(),
+                                                4.5,
+                                                p.status_color(&status),
+                                            );
+                                            let label = match status.as_str() {
+                                                "online" => "Online",
+                                                "idle" => "Idle",
+                                                "dnd" => "Do Not Disturb",
+                                                "invisible" => "Invisible",
+                                                _ => "Offline",
+                                            };
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(13.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        if !is_me {
+                                            ui.add_space(6.0);
+                                            section(ui, "NOTE");
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut note)
+                                                    .id(egui::Id::new(("card_note", &user_id)))
+                                                    .hint_text(
+                                                        "Click to add a note (only you can see it)",
+                                                    )
+                                                    .frame(false)
+                                                    .desired_rows(1)
+                                                    .font(egui::FontId::proportional(12.5))
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(12.0);
+                                if is_me {
+                                    if primary_button(ui, &p, "Edit Profile", true).clicked() {
+                                        edit_profile = true;
+                                    }
+                                } else {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.pr.card_msg)
+                                            .id(egui::Id::new(("card_msg", &user_id)))
+                                            .hint_text(format!("Message @{}", user.name()))
+                                            .margin(Margin::symmetric(10.0, 9.0))
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    if r.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        let t = self.pr.card_msg.trim().to_string();
+                                        dm_text = Some(t);
+                                    }
+                                }
+                            });
+                    });
+            });
+        if note != note_before {
+            if note.trim().is_empty() {
+                self.cfg.prefs.notes.remove(&user_id);
+            } else {
+                self.cfg.prefs.notes.insert(user_id.clone(), note);
+            }
+            self.cfg.save();
+        }
+        // click anywhere else (or Esc) closes it; the click that opened it doesn't count
+        let opened_now = fresh;
+        if !opened_now
+            && ctx.input(|i| i.pointer.any_pressed())
+            && !area
+                .response
+                .rect
+                .contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+        {
+            close = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if edit_profile {
+            self.open_settings();
+            self.st.page = crate::settings::Page::Profile;
+            close = true;
+        }
+        if let Some(text) = dm_text {
+            // open (or create) the DM, then send what was typed
+            if !text.is_empty() {
+                self.pr.pending_dm = Some((user_id.clone(), text));
+            }
             self.send(Cmd::CreateDm {
                 user_ids: vec![user_id],
             });
-            open = false;
+            close = true;
         }
-        if !open {
+        if close {
             self.pr.user_card = None;
+            self.pr.card_anchor = None;
+            self.pr.card_msg.clear();
+        }
+        if appear < 1.0 {
+            ctx.request_repaint();
         }
     }
 

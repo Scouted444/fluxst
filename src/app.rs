@@ -563,10 +563,19 @@ impl App {
                 }
                 Ev::OpenChannel(c) => {
                     let id = c.id.clone();
+                    let with: Vec<String> = c.recipients.iter().map(|u| u.id.clone()).collect();
                     self.upsert_channel(c);
                     self.ex.new_group = None;
                     self.selected_guild = None;
                     self.open_channel(id);
+                    // a message typed on someone's profile card
+                    if let Some((uid, text)) = self.pr.pending_dm.take() {
+                        if with.len() == 1 && with[0] == uid {
+                            self.send_text(text);
+                        } else {
+                            self.pr.pending_dm = Some((uid, text));
+                        }
+                    }
                 }
                 Ev::GuildMade { guild_id } => {
                     self.ex.add_server = None;

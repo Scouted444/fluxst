@@ -34,6 +34,8 @@ pub struct Prefs {
     /// desktop notifications for DMs and mentions
     pub notifications: bool,
     pub notification_sound: bool,
+    /// your private notes about people, by user id
+    pub notes: std::collections::HashMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -95,6 +97,7 @@ impl Default for Prefs {
             animations: true,
             notifications: true,
             notification_sound: true,
+            notes: Default::default(),
         }
     }
 }
