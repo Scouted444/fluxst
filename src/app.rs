@@ -2387,7 +2387,7 @@ impl App {
             egui::TopBottomPanel::bottom("status")
                 .frame(
                     egui::Frame::none()
-                        .fill(p.bg_secondary)
+                        .fill(p.bg_rail)
                         .inner_margin(Margin::symmetric(10.0, 3.0)),
                 )
                 .show(ctx, |ui| {
@@ -2474,12 +2474,12 @@ impl App {
             None => ("#", "channel".to_string()),
         };
 
-        egui::TopBottomPanel::top("channel_header")
+        let header_resp = egui::TopBottomPanel::top("channel_header")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_primary)
-                    .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .stroke(Stroke::new(1.0, p.border)),
+                    .inner_margin(Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2610,6 +2610,26 @@ impl App {
                     });
                 });
             });
+        {
+            // soft shadow under the header, drawn over the chat
+            let r = header_resp.response.rect;
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("header_shadow"),
+            ));
+            let a = if p.light {
+                [30u8, 14, 6]
+            } else {
+                [110u8, 55, 22]
+            };
+            for (k, alpha) in a.iter().enumerate() {
+                let y = r.bottom() + k as f32 + 0.5;
+                painter.line_segment(
+                    [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+                    Stroke::new(1.0, Color32::from_black_alpha(*alpha)),
+                );
+            }
+        }
 
         if self.show_members && ctx.screen_rect().width() > 940.0 {
             match &channel {
@@ -2907,7 +2927,7 @@ impl App {
         egui::SidePanel::left("servers")
             .resizable(false)
             .exact_width(72.0)
-            .frame(egui::Frame::none().fill(p.bg_secondary))
+            .frame(egui::Frame::none().fill(p.bg_rail))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -3014,8 +3034,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(header)
-                                    .strong()
-                                    .size(15.0)
+                                    .font(crate::fonts::bold(15.5))
                                     .color(p.text_primary),
                             );
                             ui.with_layout(
@@ -3028,7 +3047,7 @@ impl App {
                     });
                 let (r, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(r, 0.0, p.border);
+                shadow_below(ui, r, p.light);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -3099,17 +3118,26 @@ impl App {
                                         .unwrap_or_default();
                                     for (category, list) in group_channels(&channels) {
                                         if let Some(cat) = category {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "  {}",
-                                                    cat.name.to_uppercase()
-                                                ))
-                                                .small()
-                                                .strong()
-                                                .color(p.text_faint),
-                                            );
-                                            ui.add_space(2.0);
+                                            ui.add_space(14.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(14.0, 12.0),
+                                                    Sense::hover(),
+                                                );
+                                                crate::icons::paint(
+                                                    ui.painter(),
+                                                    r.shrink(2.0),
+                                                    crate::icons::Icon::ChevronDown,
+                                                    p.text_faint,
+                                                );
+                                                ui.label(
+                                                    RichText::new(cat.name.to_uppercase())
+                                                        .font(crate::fonts::bold(11.5))
+                                                        .color(p.text_faint),
+                                                );
+                                            });
+                                            ui.add_space(3.0);
                                         }
                                         for c in list {
                                             if c.is_voice() {
@@ -3182,7 +3210,7 @@ impl App {
         egui::TopBottomPanel::bottom("me_box")
             .frame(
                 egui::Frame::none()
-                    .fill(p.bg_secondary_alt)
+                    .fill(p.bg_user)
                     .inner_margin(Margin::symmetric(8.0, 8.0)),
             )
             .show_inside(ui, |ui| {
@@ -4071,6 +4099,18 @@ fn badge(ui: &egui::Ui, p: &Palette, rect: egui::Rect, count: u32) {
     );
     ui.painter()
         .galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
+/// The soft shadow Discord puts under headers.
+fn shadow_below(ui: &egui::Ui, r: egui::Rect, light: bool) {
+    let a = if light { [28u8, 14, 6] } else { [90u8, 45, 18] };
+    for (k, alpha) in a.iter().enumerate() {
+        let y = r.top() + k as f32;
+        ui.painter().line_segment(
+            [egui::pos2(r.left(), y), egui::pos2(r.right(), y)],
+            Stroke::new(1.0, Color32::from_black_alpha(*alpha)),
+        );
+    }
 }
 
 /// Mention count at the right end of a sidebar row.

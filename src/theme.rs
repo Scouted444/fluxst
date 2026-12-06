@@ -76,6 +76,10 @@ pub struct Palette {
     pub bg_textarea: Color32,
     pub bg_header: Color32,
     pub rail_item: Color32,
+    /// the server list on the far left (darkest layer)
+    pub bg_rail: Color32,
+    /// your name / voice box at the bottom of the sidebar
+    pub bg_user: Color32,
     pub hover: Color32,
     pub selected: Color32,
     /// hover highlight on the chat background
@@ -200,22 +204,46 @@ impl Palette {
         let (bh, bs, bl) = sp.brand;
         Palette {
             light: false,
+            // layered like Discord/Fluxer: the chat is the lightest surface,
+            // the channel list a step darker, the server rail darkest
             bg_primary: if sp.black {
                 Color32::BLACK
             } else {
-                c(h, t, d(5.0))
+                c(h, t, d(12.6))
             },
-            bg_secondary: c(h, t, d(10.59)),
-            bg_secondary_alt: c(h, t, d(14.15)),
-            bg_tertiary: c(h, t, d(17.16)),
-            bg_textarea: c(h, t, d(14.69)),
-            bg_header: c(h, t, d(19.25)),
-            rail_item: c(h, t, d(16.7)),
-            hover: c(h, t, d(14.6).max(9.0)),
-            selected: c(h, t, d(19.5).max(13.0)),
-            hover_chat: c(h, t, d(8.2).max(5.0)),
-            border: ca(h, t, 50.0, 0.2),
-            code_bg: c(h, t, d(13.4)),
+            bg_secondary: if sp.black {
+                c(h, t, 4.0)
+            } else {
+                c(h, t, d(10.0))
+            },
+            bg_secondary_alt: if sp.black {
+                c(h, t, 7.0)
+            } else {
+                c(h, t, d(9.2))
+            },
+            bg_tertiary: c(h, t, d(18.5).max(10.0)),
+            bg_textarea: c(h, t, d(16.4).max(8.0)),
+            bg_header: c(h, t, d(22.0).max(12.0)),
+            rail_item: c(h, t, d(14.8).max(8.0)),
+            bg_rail: if sp.black {
+                Color32::BLACK
+            } else {
+                c(h, t, d(6.8))
+            },
+            bg_user: if sp.black {
+                c(h, t, 3.0)
+            } else {
+                c(h, t, d(8.2))
+            },
+            hover: c(h, t, d(13.6).max(8.0)),
+            selected: c(h, t, d(17.8).max(11.0)),
+            hover_chat: if sp.black {
+                c(h, t, 5.0)
+            } else {
+                c(h, t, d(11.4))
+            },
+            border: ca(h, t, 2.0, 0.55),
+            code_bg: c(h, t, d(9.0).max(4.0)),
             brand: c(bh, bs, bl),
             brand_light: c(bh, 100.0, 84.0),
             text_primary: c(h, t, 96.0),
@@ -241,16 +269,18 @@ impl Palette {
         let (bh, bs, bl) = sp.brand;
         Palette {
             light: true,
-            bg_primary: c(h, t, 98.5),
-            bg_secondary: c(h, t, 92.84),
-            bg_secondary_alt: c(h, t, 90.96),
-            bg_tertiary: c(h, t, 88.2),
-            bg_textarea: c(h, t, 95.68),
+            bg_primary: c(h, t, 99.6),
+            bg_secondary: c(h, t, 95.4),
+            bg_secondary_alt: c(h, t, 96.6),
+            bg_tertiary: c(h, t, 90.5),
+            bg_textarea: c(h, t, 93.8),
             bg_header: c(h, t, 86.18),
-            rail_item: c(h, t, 87.53),
-            hover: c(h, t, 89.6),
-            selected: c(h, t, 86.4),
-            hover_chat: c(h, t, 96.0),
+            rail_item: c(h, t, 99.6),
+            bg_rail: c(h, t, 89.5),
+            bg_user: c(h, t, 92.6),
+            hover: c(h, t, 91.6),
+            selected: c(h, t, 88.0),
+            hover_chat: c(h, t, 97.4),
             border: ca(h, t, 40.0, 0.15),
             code_bg: c(h, t, 97.8),
             brand: c(bh, bs, bl),
@@ -290,6 +320,20 @@ impl Palette {
         v.window_stroke = Stroke::new(1.0, self.border);
         v.window_rounding = Rounding::same(10.0);
         v.menu_rounding = Rounding::same(8.0);
+        // soft drop shadows on menus, tooltips and pop-ups
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 6.0),
+            blur: 22.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(if self.light { 40 } else { 110 }),
+        };
+        v.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 10.0),
+            blur: 36.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(if self.light { 50 } else { 130 }),
+        };
+        v.window_highlight_topmost = false;
         v.extreme_bg_color = self.bg_textarea;
         v.faint_bg_color = self.bg_secondary_alt;
         v.code_bg_color = self.code_bg;
@@ -329,6 +373,14 @@ impl Palette {
 
         w.open = w.hovered;
         ctx.set_visuals(v);
+        ctx.style_mut(|s| {
+            // thin scrollbars that get wider on hover, like Discord
+            s.spacing.scroll = egui::style::ScrollStyle::thin();
+            s.spacing.scroll.bar_width = 8.0;
+            s.spacing.scroll.floating_allocated_width = 0.0;
+            s.spacing.menu_margin = egui::Margin::same(6.0);
+            s.spacing.interact_size.y = 24.0;
+        });
     }
 }
 
