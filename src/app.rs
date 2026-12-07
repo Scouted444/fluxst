@@ -25,6 +25,9 @@ mod calls_ui;
 #[path = "server_settings.rs"]
 pub(crate) mod server_settings;
 
+#[path = "group_ui.rs"]
+pub(crate) mod group_ui;
+
 #[derive(PartialEq)]
 pub(crate) enum Screen {
     Login,
@@ -97,6 +100,7 @@ enum MsgAction {
     CancelEdit,
     Delete(String, String),
     Copy(String),
+    Quote(String),
     LoadOlder(String),
     Retry(String, String),
     ShowUser(String),
@@ -155,6 +159,13 @@ pub struct App {
     // settings
     pub(crate) settings_open: bool,
     pub(crate) server_settings: Option<server_settings::ServerSettings>,
+    pub(crate) group_edit: Option<group_ui::GroupEdit>,
+    /// unsent composer text per channel
+    drafts: HashMap<String, String>,
+    /// newest message seen in each channel, for the "NEW" divider
+    seen: HashMap<String, String>,
+    /// (channel, last message seen before it got new ones)
+    new_marker: Option<(String, String)>,
     pub(crate) st: SettingsState,
 
     /// unread mentions (and DM messages) per channel, for the red badges
@@ -253,6 +264,10 @@ impl App {
             toast: None,
             settings_open: false,
             server_settings: None,
+            group_edit: None,
+            drafts: HashMap::new(),
+            seen: HashMap::new(),
+            new_marker: None,
             st: SettingsState::default(),
             images: Images::default(),
             mention_sel: 0,
@@ -675,6 +690,25 @@ impl App {
                     }
                 }
                 Ev::ChannelUpsert(c) => self.upsert_channel(c),
+                Ev::Recipient {
+                    channel_id,
+                    user,
+                    added,
+                } => {
+                    let me = self.me.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+                    if !added && user.id == me {
+                        self.dms.retain(|c| c.id != channel_id);
+                        if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
+                            self.selected_channel = None;
+                        }
+                    } else if let Some(c) = self.dms.iter_mut().find(|c| c.id == channel_id) {
+                        c.recipients.retain(|u| u.id != user.id);
+                        if added {
+                            c.recipients.push(user.clone());
+                        }
+                        self.remember_user(&user);
+                    }
+                }
                 Ev::ChannelRemove { id } => {
                     self.dms.retain(|c| c.id != id);
                     for g in &mut self.guilds {
@@ -1028,6 +1062,14 @@ impl App {
             self.remember_user(u);
         }
         if let Some(existing) = self.find_channel_mut(&c.id) {
+            let mut c = c;
+            // updates don't always carry these
+            if c.recipients.is_empty() {
+                c.recipients = std::mem::take(&mut existing.recipients);
+            }
+            if c.last_message_id.is_none() {
+                c.last_message_id = existing.last_message_id.take();
+            }
             *existing = c;
             return;
         }
@@ -1333,6 +1375,23 @@ impl App {
             .and_then(|c| c.guild_id.clone())
             .unwrap_or_default();
         self.last_channel.insert(key, id.clone());
+        // keep what was typed in the channel we're leaving
+        if self.selected_channel.as_deref() != Some(id.as_str()) {
+            let text = std::mem::take(&mut self.composer);
+            if let Some(prev) = self.selected_channel.clone() {
+                if text.trim().is_empty() {
+                    self.drafts.remove(&prev);
+                } else {
+                    self.drafts.insert(prev, text);
+                }
+            }
+            self.composer = self.drafts.remove(&id).unwrap_or_default();
+        }
+        self.new_marker = if self.unread.contains(&id) {
+            self.seen.get(&id).map(|m| (id.clone(), m.clone()))
+        } else {
+            None
+        };
         self.unread.remove(&id);
         self.mentions.remove(&id);
         self.search = None;
@@ -2390,6 +2449,7 @@ impl App {
         self.emoji_picker(ctx);
         self.add_server_dialog(ctx);
         self.new_group_dialog(ctx);
+        self.group_settings_ui(ctx);
         self.invite_dialog(ctx);
         self.new_channel_dialog(ctx);
         if self.cfg.prefs.show_status_bar {
@@ -2483,6 +2543,7 @@ impl App {
             None => ("#", "channel".to_string()),
         };
 
+        let mut header_group: Option<String> = None;
         let header_resp = egui::TopBottomPanel::top("channel_header")
             .show_separator_line(false)
             .frame(
@@ -2492,19 +2553,50 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    crate::icons::paint(
-                        ui.painter(),
-                        ir.shrink(1.0),
-                        if channel.as_ref().map(|c| c.is_voice()).unwrap_or(false) {
-                            crate::icons::Icon::Speaker
-                        } else if icon == "#" {
-                            crate::icons::Icon::Hash
-                        } else {
-                            crate::icons::Icon::User
-                        },
-                        p.text_faint,
-                    );
+                    let dm = channel.as_ref().filter(|c| c.guild_id.is_none());
+                    if let Some(c) = dm {
+                        let (ir, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        if c.kind == 3 {
+                            group_ui::paint_group_icon(
+                                ui,
+                                ir,
+                                &p,
+                                &self.images,
+                                &self.users,
+                                c,
+                                p.bg_primary,
+                            );
+                            if resp.on_hover_text("Group settings").clicked() {
+                                header_group = Some(c.id.clone());
+                            }
+                        } else if let Some(u) = c.recipients.first() {
+                            let hash = self
+                                .users
+                                .get(&u.id)
+                                .and_then(|x| x.avatar.clone())
+                                .or_else(|| u.avatar.clone());
+                            let tex = self.images.user(&u.id, hash.as_deref(), 64);
+                            paint_avatar(ui, ir, &u.id, u.name(), tex.as_ref());
+                            if resp.on_hover_text("View profile").clicked() {
+                                self.pr.user_card = Some(u.id.clone());
+                            }
+                        }
+                        ui.add_space(2.0);
+                    } else {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        crate::icons::paint(
+                            ui.painter(),
+                            ir.shrink(1.0),
+                            if channel.as_ref().map(|c| c.is_voice()).unwrap_or(false) {
+                                crate::icons::Icon::Speaker
+                            } else if icon == "#" {
+                                crate::icons::Icon::Hash
+                            } else {
+                                crate::icons::Icon::User
+                            },
+                            p.text_faint,
+                        );
+                    }
                     ui.label(
                         RichText::new(&title)
                             .family(crate::fonts::bold_family())
@@ -2552,6 +2644,19 @@ impl App {
                             .as_ref()
                             .map(|c| c.guild_id.is_none())
                             .unwrap_or(false);
+                        if let Some(c) = channel.as_ref().filter(|c| c.kind == 3) {
+                            if crate::icons::button(
+                                ui,
+                                &p,
+                                crate::icons::Icon::Gear,
+                                18.0,
+                                "Group settings",
+                            )
+                            .clicked()
+                            {
+                                header_group = Some(c.id.clone());
+                            }
+                        }
                         if dm_like && !self.in_call(&channel_id) {
                             if crate::icons::button(
                                 ui,
@@ -2619,6 +2724,9 @@ impl App {
                     });
                 });
             });
+        if let Some(id) = header_group {
+            self.open_group_settings(&id);
+        }
         {
             // soft shadow under the header, drawn over the chat
             let r = header_resp.response.rect;
@@ -2744,6 +2852,16 @@ impl App {
                     dm_user,
                     audio: audio_view.clone(),
                     gif_previews: &self.ex.gif_previews,
+                    guild: channel
+                        .as_ref()
+                        .and_then(|c| c.guild_id.clone())
+                        .unwrap_or_else(|| "@me".into()),
+                    group: channel.clone().filter(|c| c.kind == 3),
+                    new_after: self
+                        .new_marker
+                        .as_ref()
+                        .filter(|(c, _)| c == &channel_id)
+                        .and_then(|(_, m)| m.parse().ok()),
                 };
                 let mut area = egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
@@ -2755,6 +2873,11 @@ impl App {
                 let out = area.show(ui, |ui| {
                     action = message_list(ui, &view, entry, &mut self.edit_text, lookup);
                 });
+                if let Some(last) = entry.list.iter().rev().find(|m| !m.pending) {
+                    if self.seen.get(&channel_id) != Some(&last.id) {
+                        self.seen.insert(channel_id.clone(), last.id.clone());
+                    }
+                }
                 // "Jump to present" when you've scrolled up a long way
                 let from_bottom =
                     out.content_size.y - (out.state.offset.y + out.inner_rect.height());
@@ -2899,6 +3022,14 @@ impl App {
                 }
             }
             MsgAction::Copy(text) => ctx.copy_text(text),
+            MsgAction::Quote(text) => {
+                let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
+                if !self.composer.is_empty() && !self.composer.ends_with('\n') {
+                    self.composer.push('\n');
+                }
+                self.composer.push_str(&quoted);
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("fluxst_message_input")));
+            }
             MsgAction::ShowUser(id) => self.pr.user_card = Some(id),
             MsgAction::Retry(channel_id, local_id) => {
                 let content = self
@@ -3116,6 +3247,7 @@ impl App {
                 self.voice_panel(ui);
 
                 let mut open: Option<String> = None;
+                let mut dm_menu: Option<(String, u8)> = None;
                 let mut join_vc: Option<(String, String)> = None;
                 let header = match &self.selected_guild {
                     None => "Direct Messages".to_string(),
@@ -3189,14 +3321,71 @@ impl App {
                                         } else {
                                             None
                                         };
-                                        let row = nav_row(
-                                            ui,
-                                            &p,
-                                            &title,
-                                            selected,
-                                            unread,
-                                            RowIcon::Avatar(&first, tex, sub),
-                                        );
+                                        let icon = if c.kind == 3 {
+                                            let images = &self.images;
+                                            let users = &self.users;
+                                            let ring =
+                                                if selected { p.selected } else { p.bg_secondary };
+                                            let n = c.recipients.len() + 1;
+                                            RowIcon::Painted(
+                                                Box::new(move |ui: &egui::Ui, r: egui::Rect| {
+                                                    group_ui::paint_group_icon(
+                                                        ui, r, &p, images, users, c, ring,
+                                                    )
+                                                }),
+                                                Some(format!("{n} Members")),
+                                            )
+                                        } else {
+                                            RowIcon::Avatar(&first, tex, sub)
+                                        };
+                                        let draft = self.drafts.contains_key(&c.id) && !selected;
+                                        let row = nav_row(ui, &p, &title, selected, unread, icon);
+                                        if draft {
+                                            crate::icons::paint(
+                                                ui.painter(),
+                                                egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        row.rect.right() - 16.0,
+                                                        row.rect.center().y,
+                                                    ),
+                                                    Vec2::splat(12.0),
+                                                ),
+                                                crate::icons::Icon::Pencil,
+                                                p.text_faint,
+                                            );
+                                        }
+                                        let cid = c.id.clone();
+                                        let is_group = c.kind == 3;
+                                        row.context_menu(|ui| {
+                                            use crate::icons::{menu_item, Icon};
+                                            ui.set_min_width(190.0);
+                                            if menu_item(ui, &p, Icon::Check, "Mark As Read")
+                                                .clicked()
+                                            {
+                                                dm_menu = Some((cid.clone(), 1));
+                                                ui.close_menu();
+                                            }
+                                            if is_group
+                                                && menu_item(ui, &p, Icon::Gear, "Group Settings")
+                                                    .clicked()
+                                            {
+                                                dm_menu = Some((cid.clone(), 2));
+                                                ui.close_menu();
+                                            }
+                                            if menu_item(ui, &p, Icon::Copy, "Copy Channel ID")
+                                                .clicked()
+                                            {
+                                                dm_menu = Some((cid.clone(), 3));
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            let label =
+                                                if is_group { "Leave Group" } else { "Close DM" };
+                                            if menu_item(ui, &p, Icon::Logout, label).clicked() {
+                                                dm_menu = Some((cid.clone(), 4));
+                                                ui.close_menu();
+                                            }
+                                        });
                                         row_badge(
                                             ui,
                                             &p,
@@ -3294,6 +3483,32 @@ impl App {
                     });
                 if let Some(id) = open {
                     self.open_channel(id);
+                }
+                match dm_menu {
+                    Some((id, 1)) => {
+                        self.unread.remove(&id);
+                        self.mentions.remove(&id);
+                    }
+                    Some((id, 2)) => self.open_group_settings(&id),
+                    Some((id, 3)) => ui.ctx().copy_text(id),
+                    Some((id, 4)) => {
+                        let group = self.dms.iter().any(|c| c.id == id && c.kind == 3);
+                        if group {
+                            self.open_group_settings(&id);
+                            if let Some(g) = self.group_edit.as_mut() {
+                                g.confirm_leave = true;
+                            }
+                        } else {
+                            self.send(Cmd::Api {
+                                tag: format!("dmclose:{id}"),
+                                method: "DELETE",
+                                path: format!("/channels/{id}"),
+                                body: None,
+                                reason: None,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some((gid, id)) = join_vc {
                     self.selected_channel = Some(id.clone());
@@ -3797,6 +4012,28 @@ impl App {
                 if start_rec {
                     self.start_recording();
                 }
+                // a character counter once you get near the limit
+                let count = self.composer.chars().count();
+                if count > 1800 {
+                    let left = 2000i64 - count as i64;
+                    let pos = egui::pos2(ui.max_rect().right() - 14.0, resp.rect.top() - 16.0);
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("char_count"),
+                    ));
+                    let g = painter.layout_no_wrap(
+                        left.to_string(),
+                        crate::fonts::bold(12.0),
+                        if left < 0 { p.danger } else { p.warning },
+                    );
+                    let bg = egui::Rect::from_min_size(
+                        pos - Vec2::new(g.size().x + 10.0, g.size().y / 2.0 + 3.0),
+                        g.size() + Vec2::new(10.0, 6.0),
+                    );
+                    painter.rect_filled(bg, 6.0, p.bg_tertiary);
+                    let c = if left < 0 { p.danger } else { p.warning };
+                    painter.galley(bg.min + Vec2::new(5.0, 3.0), g, c);
+                }
                 // Detect Enter after the text box has handled input. The box may have
                 // inserted a newline already; send_message trims it off.
                 let enter = resp.has_focus()
@@ -4237,6 +4474,8 @@ enum RowIcon<'a> {
     Glyph(crate::icons::Icon),
     /// user id, avatar texture, optional second line (activity / custom status)
     Avatar(&'a str, Option<egui::TextureHandle>, Option<String>),
+    /// something drawn by the caller (group pictures), optional second line
+    Painted(Box<dyn FnOnce(&egui::Ui, egui::Rect) + 'a>, Option<String>),
 }
 
 /// A sidebar row (channel or DM) with hover/selected backgrounds.
@@ -4249,7 +4488,7 @@ fn nav_row(
     icon: RowIcon,
 ) -> egui::Response {
     let height = match icon {
-        RowIcon::Avatar(..) => 42.0,
+        RowIcon::Avatar(..) | RowIcon::Painted(..) => 42.0,
         RowIcon::Glyph(_) => 32.0,
     };
     let (rect, resp) =
@@ -4290,6 +4529,15 @@ fn nav_row(
                 Vec2::splat(32.0),
             );
             paint_avatar(ui, r, id, text, tex.as_ref());
+            x += 42.0;
+            subtitle = sub;
+        }
+        RowIcon::Painted(paint, sub) => {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(x + 16.0, rect.center().y),
+                Vec2::splat(32.0),
+            );
+            paint(ui, r);
             x += 42.0;
             subtitle = sub;
         }
@@ -4463,6 +4711,12 @@ struct ListView<'a> {
     dm_user: Option<(String, Option<String>)>,
     audio: AudioView,
     gif_previews: &'a HashMap<String, (String, u32, u32)>,
+    /// guild id, or "@me" for DMs (for message links)
+    guild: String,
+    /// the group DM being shown, for its picture
+    group: Option<Channel>,
+    /// draw a "NEW" divider before the first message after this id
+    new_after: Option<u64>,
 }
 
 /// What the audio player is doing, for drawing voice messages.
@@ -4570,6 +4824,7 @@ fn message_list(
     let mut prev: Option<&Message> = None;
     let base_opacity = ui.opacity();
     let mut last_day: Option<chrono::NaiveDate> = None;
+    let mut new_shown = false;
     for m in &entry.list {
         if let Some(q) = &v.search {
             if !m.content.to_lowercase().contains(q.as_str())
@@ -4591,6 +4846,17 @@ fn message_list(
         }
         ui.set_opacity(base_opacity * fade);
 
+        // a red "NEW" line above the first message you haven't seen
+        if let Some(after) = v.new_after {
+            if !new_shown
+                && !m.pending
+                && m.author.id != v.me_id
+                && m.id.parse::<u64>().map_or(false, |x| x > after)
+            {
+                new_shown = true;
+                new_divider(ui, p);
+            }
+        }
         // a divider whenever the day changes
         let day = local_day(&m.timestamp);
         let new_day = day.is_some() && day != last_day;
@@ -4947,6 +5213,17 @@ fn channel_welcome(ui: &mut egui::Ui, v: &ListView) {
                     let tex = v.images.user(id, hash.as_deref(), 128);
                     paint_avatar(ui, r, id, v.title, tex.as_ref());
                 }
+                None if v.group.is_some() => {
+                    group_ui::paint_group_icon(
+                        ui,
+                        r,
+                        p,
+                        v.images,
+                        v.users,
+                        v.group.as_ref().unwrap(),
+                        p.bg_primary,
+                    );
+                }
                 None => {
                     ui.painter().circle_filled(r.center(), 36.0, p.bg_tertiary);
                     crate::icons::paint(
@@ -5028,6 +5305,50 @@ fn skeleton_rows(ui: &mut egui::Ui, p: &Palette) {
 }
 
 /// "December 4, 2026" with lines either side.
+/// The red line marking where unread messages start.
+fn new_divider(ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(10.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+    let y = r.center().y;
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left() + 16.0, y),
+            egui::pos2(r.right() - 48.0, y),
+        ],
+        Stroke::new(1.0, p.danger),
+    );
+    let tag = egui::Rect::from_min_max(
+        egui::pos2(r.right() - 50.0, y - 8.0),
+        egui::pos2(r.right() - 10.0, y + 8.0),
+    );
+    ui.painter().rect_filled(
+        tag,
+        Rounding {
+            nw: 2.0,
+            sw: 2.0,
+            ne: 4.0,
+            se: 4.0,
+        },
+        p.danger,
+    );
+    ui.painter().add(Shape::convex_polygon(
+        vec![
+            egui::pos2(tag.left() - 6.0, y),
+            egui::pos2(tag.left() + 1.0, tag.top()),
+            egui::pos2(tag.left() + 1.0, tag.bottom()),
+        ],
+        p.danger,
+        Stroke::NONE,
+    ));
+    ui.painter().text(
+        tag.center(),
+        Align2::CENTER_CENTER,
+        "NEW",
+        crate::fonts::bold(10.5),
+        Color32::WHITE,
+    );
+}
+
 fn day_divider(ui: &mut egui::Ui, p: &Palette, day: Option<chrono::NaiveDate>) {
     ui.add_space(16.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
@@ -5457,8 +5778,19 @@ fn message_menu(
         *action = Some(MsgAction::StartEdit(m.id.clone(), m.content.clone()));
         ui.close_menu();
     }
+    if !m.content.is_empty() && menu_item(ui, p, Icon::Chat, "Quote").clicked() {
+        *action = Some(MsgAction::Quote(m.content.clone()));
+        ui.close_menu();
+    }
     if menu_item(ui, p, Icon::Copy, "Copy Text").clicked() {
         *action = Some(MsgAction::Copy(m.content.clone()));
+        ui.close_menu();
+    }
+    if !m.pending && menu_item(ui, p, Icon::Link, "Copy Message Link").clicked() {
+        *action = Some(MsgAction::Copy(format!(
+            "https://web.fluxer.app/channels/{}/{}/{}",
+            v.guild, channel_id, m.id
+        )));
         ui.close_menu();
     }
     if menu_item(ui, p, Icon::User, "View Profile").clicked() {

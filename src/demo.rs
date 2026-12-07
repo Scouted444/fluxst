@@ -17,7 +17,7 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 14] = [
+const SCENES: [&str; 16] = [
     "chat-dark",
     "profile-card",
     "voice-channel",
@@ -31,6 +31,8 @@ const SCENES: [&str; 14] = [
     "server-overview",
     "server-roles",
     "server-members",
+    "group-chat",
+    "group-settings",
     "login",
 ];
 
@@ -111,7 +113,8 @@ impl App {
             .unwrap(),
             parse_channel(
                 &json!({"id": "401", "type": 3, "name": "weekend plans",
-                    "recipients": [user("102", "jaxon", "Jaxon"), user("104", "nova", "Nova")]}),
+                    "owner_id": ME, "nicks": {"104": "nova the great"},
+                    "recipients": [user("102", "jaxon", "Jaxon"), user("104", "nova", "Nova"), user("103", "pixel", "Pixel")]}),
                 None,
             )
             .unwrap(),
@@ -235,6 +238,31 @@ impl App {
             older: false,
             reached_start: true,
         });
+        let gm = |id: &str, author: (&str, &str, &str), min: i64, content: &str| {
+            json!({"id": id, "channel_id": "401", "author": user(author.0, author.1, author.2),
+                "timestamp": ts(min), "content": content})
+        };
+        let jax = ("102", "jaxon", "Jaxon");
+        let nova = ("104", "nova", "Nova");
+        let pix = ("103", "pixel", "Pixel");
+        let group = [
+            gm("700", jax, 50, "ok who's in for **saturday**?"),
+            gm("701", me_a, 49, "me! picnic or arcade?"),
+            gm("702", nova, 48, "arcade, it's supposed to rain ☔"),
+            gm(
+                "703",
+                pix,
+                6,
+                "> arcade, it's supposed to rain\ncan confirm, bringing tokens 🪙",
+            ),
+            gm("704", jax, 5, "deal. 2pm at the usual spot"),
+        ];
+        self.injected.push_back(Ev::History {
+            channel_id: "401".into(),
+            messages: group.iter().filter_map(parse_message).collect(),
+            older: false,
+            reached_start: true,
+        });
         // a few people hanging out in voice
         for (uid, mute) in [("101", false), ("104", true), ("105", false)] {
             self.voice.insert(
@@ -319,6 +347,7 @@ impl App {
         self.ex.server_menu = false;
         self.settings_open = false;
         self.server_settings = None;
+        self.group_edit = None;
         self.switcher = None;
         self.screen = Screen::Main;
         match name {
@@ -372,6 +401,23 @@ impl App {
                 self.open_server_settings("200".into());
                 let ss = self.server_settings.as_mut().unwrap();
                 ss.demo_fill(name);
+            }
+            "group-chat" => {
+                self.selected_guild = None;
+                self.seen.insert("401".into(), "702".into());
+                self.unread.insert("401".into());
+                self.open_channel("401".into());
+                self.drafts.insert("400".into(), "brb".into());
+                self.composer = "see you all saturday!".into();
+            }
+            "group-settings" => {
+                self.selected_guild = None;
+                self.open_channel("401".into());
+                self.open_group_settings("401");
+                self.ex.friends = Some(vec![
+                    parse_user(&user("101", "mira", "Mira")),
+                    parse_user(&user("105", "theo", "Theo")),
+                ]);
             }
             "login" => self.screen = Screen::Login,
             _ => {}

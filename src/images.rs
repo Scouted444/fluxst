@@ -105,6 +105,35 @@ impl Images {
             .map(|p| p.tex)
     }
 
+    /// A group DM's picture. Fluxer keeps these next to server icons; the
+    /// Discord-style channel-icons path is tried if that fails.
+    pub fn group_icon(
+        &self,
+        channel_id: &str,
+        hash: Option<&str>,
+        px: u32,
+    ) -> Option<TextureHandle> {
+        let hash = hash?;
+        if self.media.is_empty() || hash.is_empty() {
+            return None;
+        }
+        let key = format!("gicon/{channel_id}/{hash}@{px}");
+        let url = format!("{}/icons/{channel_id}/{hash}.webp?size={px}", self.media);
+        if !self.slots.borrow().contains_key(&key) && !self.fallbacks.borrow().contains_key(&key) {
+            self.fallbacks.borrow_mut().insert(
+                key.clone(),
+                (
+                    px,
+                    vec![format!(
+                        "{}/channel-icons/{channel_id}/{hash}.webp?size={px}",
+                        self.media
+                    )],
+                ),
+            );
+        }
+        self.pic(&key, &url, px, false).map(|p| p.tex)
+    }
+
     /// A server's custom emoji.
     pub fn custom_emoji(&self, id: &str, animated: bool) -> Option<TextureHandle> {
         if self.media.is_empty() {

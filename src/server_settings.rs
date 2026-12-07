@@ -324,6 +324,19 @@ impl App {
 
     /// Answers to the requests made from Server Settings.
     pub(crate) fn on_api_done(&mut self, tag: String, result: Result<Value, String>) {
+        if let Some(id) = tag.strip_prefix("dmclose:") {
+            if result.is_ok() {
+                self.dms.retain(|c| c.id != id);
+                if self.selected_channel.as_deref() == Some(id) {
+                    self.selected_channel = None;
+                }
+            }
+            return;
+        }
+        if let Some(t) = tag.strip_prefix("grp:") {
+            self.on_group_api(t, result);
+            return;
+        }
         let Some(tag) = tag.strip_prefix("ss:") else {
             return;
         };

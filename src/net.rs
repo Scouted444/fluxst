@@ -357,6 +357,12 @@ pub enum Ev {
     },
     GuildRemove(String),
     ChannelUpsert(Channel),
+    /// someone joined or left a group DM
+    Recipient {
+        channel_id: String,
+        user: crate::model::User,
+        added: bool,
+    },
     ChannelRemove {
         id: String,
     },
@@ -2344,6 +2350,15 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
                 if let Some(c) = parse_channel(c, gid.as_deref()) {
                     out.send(Ev::ChannelUpsert(c));
                 }
+            }
+        }
+        "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" => {
+            if let (Some(channel_id), Some(u)) = (s(d, "channel_id"), d.get("user")) {
+                out.send(Ev::Recipient {
+                    channel_id,
+                    user: parse_user(u),
+                    added: name == "CHANNEL_RECIPIENT_ADD",
+                });
             }
         }
         "CHANNEL_DELETE" => {

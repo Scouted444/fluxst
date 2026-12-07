@@ -40,6 +40,13 @@ pub struct Channel {
     pub parent_id: Option<String>,
     pub last_message_id: Option<String>,
     pub recipients: Vec<User>,
+    /// group DM picture hash
+    pub icon: Option<String>,
+    /// group DM owner
+    pub owner_id: Option<String>,
+    /// group DM nicknames by user id
+    pub nicks: std::collections::HashMap<String, String>,
+    pub topic: Option<String>,
 }
 
 impl Channel {
@@ -370,6 +377,18 @@ pub fn parse_channel(v: &Value, guild_id: Option<&str>) -> Option<Channel> {
         parent_id: s(v, "parent_id"),
         last_message_id: s(v, "last_message_id"),
         recipients,
+        icon: s(v, "icon").filter(|x| !x.is_empty()),
+        owner_id: s(v, "owner_id"),
+        nicks: v
+            .get("nicks")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        topic: s(v, "topic").filter(|x| !x.is_empty()),
     })
 }
 
