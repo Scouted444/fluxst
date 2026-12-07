@@ -17,7 +17,7 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 11] = [
+const SCENES: [&str; 14] = [
     "chat-dark",
     "profile-card",
     "voice-channel",
@@ -28,6 +28,9 @@ const SCENES: [&str; 11] = [
     "chat-light",
     "chat-midnight",
     "server-menu",
+    "server-overview",
+    "server-roles",
+    "server-members",
     "login",
 ];
 
@@ -65,7 +68,7 @@ impl App {
             .map(|(id, u, d)| parse_user(&user(id, u, d)))
             .collect();
         let guild = |id: &str, name: &str, channels: serde_json::Value| {
-            parse_guild(&json!({"id": id, "name": name, "channels": channels}))
+            parse_guild(&json!({"id": id, "name": name, "channels": channels, "owner_id": ME}))
                 .map(|(g, _)| g)
                 .unwrap()
         };
@@ -315,6 +318,7 @@ impl App {
         self.ex.emoji_open = false;
         self.ex.server_menu = false;
         self.settings_open = false;
+        self.server_settings = None;
         self.switcher = None;
         self.screen = Screen::Main;
         match name {
@@ -363,6 +367,11 @@ impl App {
                 self.selected_guild = Some("200".into());
                 self.selected_channel = Some("301".into());
                 self.ex.server_menu = true;
+            }
+            "server-overview" | "server-roles" | "server-members" => {
+                self.open_server_settings("200".into());
+                let ss = self.server_settings.as_mut().unwrap();
+                ss.demo_fill(name);
             }
             "login" => self.screen = Screen::Login,
             _ => {}

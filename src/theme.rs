@@ -403,32 +403,66 @@ pub fn fade(c: Color32, t: f32) -> Color32 {
 
 /// A filled brand-colored button, like Fluxer's primary buttons.
 pub fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let fill = if enabled {
-        p.brand
-    } else {
-        p.brand.linear_multiply(0.45)
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong())
-            .fill(fill)
-            .rounding(Rounding::same(6.0))
-            .min_size(egui::vec2(96.0, 32.0)),
-    )
+    solid_button(ui, text, p.brand, Color32::WHITE, enabled)
 }
 
 /// A red button for destructive actions.
 pub fn danger_button(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let fill = if enabled {
-        p.danger
+    solid_button(ui, text, p.danger, Color32::WHITE, enabled)
+}
+
+/// A quiet grey button (Cancel, Reset, ...).
+pub fn secondary_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    enabled: bool,
+) -> egui::Response {
+    solid_button(ui, text, p.bg_tertiary, p.text_primary, enabled)
+}
+
+/// A filled button that brightens on hover and dips when pressed.
+pub fn solid_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    fill: Color32,
+    fg: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let font = crate::fonts::bold(14.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let size = egui::vec2((galley.size().x + 32.0).max(96.0), 36.0);
+    let sense = if enabled {
+        egui::Sense::click()
     } else {
-        p.danger.linear_multiply(0.45)
+        egui::Sense::hover()
     };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong())
-            .fill(fill)
-            .rounding(Rounding::same(6.0))
-            .min_size(egui::vec2(96.0, 32.0)),
-    )
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let h = crate::anim::hover(ui, resp.id, enabled && resp.hovered());
+    let press = crate::anim::toggle(
+        ui.ctx(),
+        resp.id.with("press"),
+        enabled && resp.is_pointer_button_down_on(),
+        0.08,
+    );
+    let base = if enabled {
+        fill
+    } else {
+        fill.gamma_multiply(0.45)
+    };
+    let col = lerp(
+        lerp(base, Color32::WHITE, 0.10 * h),
+        Color32::BLACK,
+        0.12 * press,
+    );
+    let r = rect.shrink(1.5 * press);
+    ui.painter().rect_filled(r, Rounding::same(6.0), col);
+    let fg = if enabled { fg } else { fg.gamma_multiply(0.6) };
+    ui.painter()
+        .galley(r.center() - galley.size() / 2.0, galley, fg);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }

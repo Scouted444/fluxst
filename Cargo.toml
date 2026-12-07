@@ -1,6 +1,6 @@
 [package]
 name = "fluxst"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2021"
 description = "A lightweight native Fluxer client written in Rust - no Electron, no browser engine"
 license = "MIT"

@@ -97,6 +97,15 @@ pub enum Cmd {
         self_deaf: bool,
         self_video: bool,
     },
+    /// any REST call; the answer comes back as Ev::ApiDone with the same tag
+    Api {
+        tag: String,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        /// sent as X-Audit-Log-Reason (not used yet)
+        reason: Option<String>,
+    },
     /// ring the other people in a DM / group call
     RingCall {
         channel_id: String,
@@ -302,6 +311,10 @@ pub enum Ev {
     },
     Rpc(crate::rpc::RpcEvent),
     EmojiNames(crate::images::EmojiNames),
+    ApiDone {
+        tag: String,
+        result: Result<Value, String>,
+    },
     VoiceState(crate::model::VoiceState),
     VoiceServer {
         channel_id: String,
@@ -1003,6 +1016,23 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 }
                 Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {}", e.message))),
             }
+        }
+        Cmd::Api {
+            tag,
+            method,
+            path,
+            body,
+            reason: _,
+        } => {
+            let m = match method {
+                "POST" => Method::POST,
+                "PUT" => Method::PUT,
+                "PATCH" => Method::PATCH,
+                "DELETE" => Method::DELETE,
+                _ => Method::GET,
+            };
+            let result = api.call(m, &path, body).await.map_err(|e| e.message);
+            out.send(Ev::ApiDone { tag, result });
         }
         Cmd::RingCall { channel_id } => {
             let path = format!("/channels/{channel_id}/call/ring");

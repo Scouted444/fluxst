@@ -1004,6 +1004,9 @@ impl App {
                 if self.ex.server_menu {
                     let mut invite = false;
                     let mut channel = false;
+                    let mut settings = false;
+                    let mut leave = false;
+                    let mut copy_id = false;
                     let area = egui::Area::new(egui::Id::new("fluxst_server_menu"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(rect.left_bottom() + Vec2::new(-170.0, 6.0))
@@ -1018,6 +1021,15 @@ impl App {
                                     channel =
                                         icons::menu_item(ui, &p, Icon::Hash, "Create Channel")
                                             .clicked();
+                                    settings =
+                                        icons::menu_item(ui, &p, Icon::Gear, "Server Settings")
+                                            .clicked();
+                                    ui.separator();
+                                    copy_id =
+                                        icons::menu_item(ui, &p, Icon::Copy, "Copy Server ID")
+                                            .clicked();
+                                    leave = icons::menu_item(ui, &p, Icon::Logout, "Leave Server")
+                                        .clicked();
                                 });
                         });
                     if invite {
@@ -1034,7 +1046,27 @@ impl App {
                     if channel {
                         self.ex.new_channel = Some(String::new());
                     }
-                    if invite || channel || (area.response.clicked_elsewhere() && !resp.clicked()) {
+                    if let Some(gid) = self.selected_guild.clone() {
+                        if copy_id {
+                            ui.ctx().copy_text(gid.clone());
+                        }
+                        if settings {
+                            self.open_server_settings(gid.clone());
+                        }
+                        if leave {
+                            self.open_server_settings(gid);
+                            if let Some(ss) = self.server_settings.as_mut() {
+                                ss.confirm = Some(crate::app::server_settings::Confirm::Leave);
+                            }
+                        }
+                    }
+                    if invite
+                        || channel
+                        || settings
+                        || leave
+                        || copy_id
+                        || (area.response.clicked_elsewhere() && !resp.clicked())
+                    {
                         self.ex.server_menu = false;
                     }
                 }

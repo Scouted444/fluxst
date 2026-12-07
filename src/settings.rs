@@ -205,7 +205,7 @@ impl SettingsState {
 
 // ---------------------------------------------------------------- helpers
 
-fn section_title(ui: &mut egui::Ui, p: &Palette, text: &str) {
+pub(crate) fn section_title(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(
         RichText::new(text)
             .font(crate::fonts::bold(21.0))
@@ -214,7 +214,7 @@ fn section_title(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(14.0);
 }
 
-fn field_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
+pub(crate) fn field_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(
         RichText::new(text.to_uppercase())
             .small()
@@ -223,14 +223,14 @@ fn field_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     );
 }
 
-fn divider(ui: &mut egui::Ui, p: &Palette) {
+pub(crate) fn divider(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(16.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, p.border);
     ui.add_space(16.0);
 }
 
-fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(crate) fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::none()
         .fill(p.bg_secondary)
         .rounding(Rounding::same(8.0))
@@ -242,7 +242,13 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
         .inner
 }
 
-fn toggle_row(ui: &mut egui::Ui, p: &Palette, value: &mut bool, title: &str, desc: &str) -> bool {
+pub(crate) fn toggle_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut bool,
+    title: &str,
+    desc: &str,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -261,7 +267,7 @@ fn toggle_row(ui: &mut egui::Ui, p: &Palette, value: &mut bool, title: &str, des
 }
 
 /// iOS-style switch.
-fn toggle_switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> egui::Response {
+pub(crate) fn toggle_switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> egui::Response {
     let size = Vec2::new(40.0, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
@@ -307,7 +313,7 @@ fn mask_email(email: &str) -> String {
     }
 }
 
-fn pick_avatar() -> Result<Option<(String, String)>, String> {
+pub(crate) fn pick_avatar() -> Result<Option<(String, String)>, String> {
     let Some(path) = rfd::FileDialog::new()
         .set_title("Choose an avatar")
         .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])

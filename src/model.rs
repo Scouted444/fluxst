@@ -63,6 +63,73 @@ pub struct Guild {
     pub emojis: Option<Vec<CustomEmoji>>,
     /// `None` means "this update didn't include channels, keep the ones we have".
     pub channels: Option<Vec<Channel>>,
+    pub owner_id: Option<String>,
+}
+
+/// A server role.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub position: i64,
+    pub permissions: u64,
+    pub hoist: bool,
+    pub mentionable: bool,
+}
+
+pub fn parse_role(v: &Value) -> Option<Role> {
+    Some(Role {
+        id: s(v, "id")?,
+        name: s(v, "name").unwrap_or_default(),
+        color: v.get("color").and_then(Value::as_u64).unwrap_or(0) as u32,
+        position: v.get("position").and_then(Value::as_i64).unwrap_or(0),
+        permissions: v
+            .get("permissions")
+            .and_then(|p| {
+                p.as_str()
+                    .and_then(|x| x.parse().ok())
+                    .or_else(|| p.as_u64())
+            })
+            .unwrap_or(0),
+        hoist: v.get("hoist").and_then(Value::as_bool).unwrap_or(false),
+        mentionable: v
+            .get("mentionable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Someone in a server, as the members list returns them.
+#[derive(Clone, Debug, Default)]
+pub struct Member {
+    pub user: User,
+    pub nick: Option<String>,
+    pub roles: Vec<String>,
+    pub joined_at: Option<String>,
+    pub timed_out_until: Option<String>,
+}
+
+pub fn parse_member(v: &Value) -> Option<Member> {
+    let user = parse_user(v.get("user")?);
+    if user.id.is_empty() {
+        return None;
+    }
+    Some(Member {
+        user,
+        nick: s(v, "nick").filter(|n| !n.is_empty()),
+        roles: v
+            .get("roles")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        joined_at: s(v, "joined_at"),
+        timed_out_until: s(v, "communication_disabled_until"),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +405,7 @@ pub fn parse_guild(v: &Value) -> Option<(Guild, Vec<User>)> {
         .map(|a| a.iter().filter_map(parse_emoji).collect());
     Some((
         Guild {
+            owner_id: s(props, "owner_id").or_else(|| s(v, "owner_id")),
             id,
             name,
             icon,

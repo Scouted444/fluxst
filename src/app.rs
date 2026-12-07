@@ -22,6 +22,9 @@ mod demo;
 #[path = "calls_ui.rs"]
 mod calls_ui;
 
+#[path = "server_settings.rs"]
+pub(crate) mod server_settings;
+
 #[derive(PartialEq)]
 pub(crate) enum Screen {
     Login,
@@ -151,6 +154,7 @@ pub struct App {
 
     // settings
     pub(crate) settings_open: bool,
+    pub(crate) server_settings: Option<server_settings::ServerSettings>,
     pub(crate) st: SettingsState,
 
     /// unread mentions (and DM messages) per channel, for the red badges
@@ -248,6 +252,7 @@ impl App {
             ram_checked: None,
             toast: None,
             settings_open: false,
+            server_settings: None,
             st: SettingsState::default(),
             images: Images::default(),
             mention_sel: 0,
@@ -867,6 +872,7 @@ impl App {
                 Ev::Rpc(e) => self.handle_rpc(e),
                 Ev::EmojiNames(names) => self.images.set_names(names),
                 Ev::VoiceState(vs) => self.on_voice_state(vs),
+                Ev::ApiDone { tag, result } => self.on_api_done(tag, result),
                 Ev::VoiceServer {
                     channel_id,
                     guild_id: _,
@@ -996,6 +1002,9 @@ impl App {
     fn upsert_guild(&mut self, g: Guild) {
         if let Some(existing) = self.guilds.iter_mut().find(|x| x.id == g.id) {
             existing.name = g.name;
+            if g.owner_id.is_some() {
+                existing.owner_id = g.owner_id;
+            }
             if g.icon.is_some() {
                 existing.icon = g.icon;
             }
@@ -2922,6 +2931,77 @@ impl App {
         }
     }
 
+    /// Right-click menu on a server icon.
+    fn rail_menu(&mut self, ctx: &egui::Context) {
+        use crate::icons::{self, Icon};
+        let key = egui::Id::new("rail_menu");
+        let Some(Some((gid, pos))) = ctx.data(|d| d.get_temp::<Option<(String, egui::Pos2)>>(key))
+        else {
+            return;
+        };
+        let p = self.pal;
+        let me = self.me.as_ref().map(|u| u.id.clone());
+        let owner = self
+            .guilds
+            .iter()
+            .find(|g| g.id == gid)
+            .and_then(|g| g.owner_id.clone())
+            == me;
+        let mut pick = 0;
+        let area = egui::Area::new(egui::Id::new("rail_menu_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(p.bg_secondary_alt)
+                    .rounding(Rounding::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(190.0);
+                        if icons::menu_item(ui, &p, Icon::Check, "Mark As Read").clicked() {
+                            pick = 1;
+                        }
+                        ui.separator();
+                        if icons::menu_item(ui, &p, Icon::Gear, "Server Settings").clicked() {
+                            pick = 2;
+                        }
+                        if icons::menu_item(ui, &p, Icon::Copy, "Copy Server ID").clicked() {
+                            pick = 3;
+                        }
+                        if !owner
+                            && icons::menu_item(ui, &p, Icon::Logout, "Leave Server").clicked()
+                        {
+                            pick = 4;
+                        }
+                    });
+            });
+        match pick {
+            1 => {
+                if let Some(g) = self.guilds.iter().find(|g| g.id == gid) {
+                    for c in g.channels.iter().flatten() {
+                        self.unread.remove(&c.id);
+                        self.mentions.remove(&c.id);
+                    }
+                }
+            }
+            2 => self.open_server_settings(gid.clone()),
+            3 => ctx.copy_text(gid.clone()),
+            4 => {
+                self.open_server_settings(gid.clone());
+                if let Some(ss) = self.server_settings.as_mut() {
+                    ss.confirm = Some(server_settings::Confirm::Leave);
+                }
+            }
+            _ => {}
+        }
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if pick != 0
+            || esc
+            || (area.response.clicked_elsewhere() && !ctx.input(|i| i.pointer.secondary_clicked()))
+        {
+            ctx.data_mut(|d| d.insert_temp::<Option<(String, egui::Pos2)>>(key, None));
+        }
+    }
+
     fn server_rail(&mut self, ctx: &egui::Context) {
         let p = self.pal;
         let logo = self.logo(ctx);
@@ -2990,8 +3070,26 @@ impl App {
                                 if b.0 {
                                     clicked = Some(g.id.clone());
                                 }
+                                let right = ui.input(|i| {
+                                    i.pointer.secondary_clicked()
+                                        && i.pointer
+                                            .interact_pos()
+                                            .map_or(false, |q| b.1.contains(q))
+                                });
+                                if right {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            egui::Id::new("rail_menu"),
+                                            Some((
+                                                g.id.clone(),
+                                                b.1.right_top() + Vec2::new(8.0, 0.0),
+                                            )),
+                                        )
+                                    });
+                                }
                                 ui.add_space(6.0);
                             }
+                            self.rail_menu(ui.ctx());
                             if let Some(id) = clicked {
                                 if self.selected_guild.as_deref() != Some(id.as_str()) {
                                     self.select_guild(Some(id));
@@ -3862,6 +3960,7 @@ impl eframe::App for App {
         self.fonts.apply(ctx);
         match self.screen {
             Screen::Main if self.settings_open => self.settings_ui(ctx),
+            Screen::Main if self.server_settings.is_some() => self.server_settings_ui(ctx),
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
         }
