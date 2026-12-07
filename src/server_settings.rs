@@ -546,6 +546,13 @@ impl App {
                         }
                         None => {
                             ui.painter().rect_filled(r, 8.0, p.rail_item);
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                initials(&guild.name),
+                                crate::fonts::bold(10.0),
+                                p.text_primary,
+                            );
                         }
                     }
                     ui.label(
@@ -639,6 +646,7 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 18.0);
                         match page {
                             SPage::Overview => self.ss_overview(ui, &guild),
                             SPage::Roles => self.ss_roles(ui, &gid),
