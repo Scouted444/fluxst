@@ -72,7 +72,7 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
         event_loop_builder: Some(Box::new(move |builder| {
             builder.with_android_app(app);
         })),
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     if let Err(e) = eframe::run_native("Fluxst", options, app_creator()) {

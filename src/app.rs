@@ -2509,7 +2509,7 @@ impl App {
         self.group_settings_ui(ctx);
         self.invite_dialog(ctx);
         self.new_channel_dialog(ctx);
-        if self.cfg.prefs.show_status_bar {
+        if self.cfg.prefs.show_status_bar && !crate::platform::MOBILE {
             egui::TopBottomPanel::bottom("status")
                 .frame(
                     egui::Frame::none()
@@ -5748,7 +5748,7 @@ fn file_card(ui: &mut egui::Ui, p: &Palette, filename: &str, size: u64, url: &st
         .rounding(10.0)
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
-            ui.set_width(340.0_f32.min(ui.available_width()));
+            ui.set_width(340.0_f32.min(ui.available_width() - 26.0).max(120.0));
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::new(26.0, 32.0), Sense::hover());
                 crate::icons::paint(ui.painter(), ir, crate::icons::Icon::File, p.brand_light);
@@ -5798,7 +5798,7 @@ fn embed_card(ui: &mut egui::Ui, p: &Palette, images: &Images, e: &crate::model:
             bottom: 12.0,
         })
         .show(ui, |ui| {
-            ui.set_max_width(440.0);
+            ui.set_max_width(440.0_f32.min(ui.available_width() - 32.0).max(120.0));
             ui.spacing_mut().item_spacing.y = 5.0;
             if let Some(u) = &e.url {
                 if let Some(host) = u.split('/').nth(2) {
@@ -6095,7 +6095,10 @@ fn media_block(
     if !images.enabled {
         return false;
     }
-    let (max_w, max_h) = (360.0_f32, 300.0_f32);
+    let (max_w, max_h) = (
+        360.0_f32.min(ui.available_width() - 8.0).max(80.0),
+        300.0_f32,
+    );
     let pic = images.media_image(url, 360);
     // size the box from the real image if loaded, else from the reported size
     let (iw, ih) = match &pic {
