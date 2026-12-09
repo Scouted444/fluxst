@@ -53,9 +53,9 @@ pub fn run() -> eframe::Result<()> {
             .with_app_id("fluxst")
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([360.0, 420.0]),
-        #[cfg(target_os = "ios")]
+        #[cfg(mobile)]
         renderer: eframe::Renderer::Wgpu,
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(mobile))]
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
