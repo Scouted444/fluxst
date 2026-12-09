@@ -1,0 +1,25 @@
+# The Android build: a small cdylib that the NativeActivity loads, wrapping the
+# same app the desktop builds run.
+[package]
+name = "fluxst-android"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "fluxst_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+fluxst = { path = "../.." }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity", "rwh_06"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# keep this crate out of any parent workspace
+[workspace]

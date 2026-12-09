@@ -1,0 +1,7 @@
+app/src/main/jniLibs/
+.gradle/
+build/
+app/build/
+*.keystore
+rust/target/
+rust/Cargo.lock

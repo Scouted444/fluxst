@@ -701,10 +701,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Choose icon…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
-                            .pick_file()
-                        {
+                        if let Some(path) = crate::platform::pick_image("Choose an icon") {
                             match image_data_uri(&path) {
                                 Ok(icon) => st.icon = Some(icon),
                                 Err(e) => st.error = Some(e),

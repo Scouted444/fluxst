@@ -1323,7 +1323,7 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
 // ---------------------------------------------------------------- images
 
 fn emoji_names_cache() -> Option<std::path::PathBuf> {
-    Some(dirs::cache_dir()?.join("fluxst").join("emoji-names.json"))
+    Some(crate::platform::cache_dir()?.join("emoji-names.json"))
 }
 
 /// Emoji names used to build FrankMoji (Emojipedia) and OpenMoji file names.

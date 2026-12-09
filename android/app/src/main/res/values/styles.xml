@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fluxst_rail">#1E1F22</color>
+    <color name="fluxst_bg">#313338</color>
+    <style name="Fluxst" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/fluxst_rail</item>
+        <item name="android:navigationBarColor">@color/fluxst_rail</item>
+        <item name="android:windowBackground">@color/fluxst_bg</item>
+    </style>
+</resources>

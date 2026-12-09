@@ -116,7 +116,7 @@ pub struct Config {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("fluxst").join("config.json"))
+    Some(crate::platform::config_dir()?.join("config.json"))
 }
 
 impl Config {

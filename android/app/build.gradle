@@ -1,0 +1,45 @@
+// No Java/Kotlin code: the app is android.app.NativeActivity loading
+// libfluxst_android.so (built by cargo-ndk into src/main/jniLibs).
+plugins {
+    id 'com.android.application'
+}
+
+def appVersion = System.getenv('VERSION') ?: '0.0.0'
+def parts = appVersion.tokenize('.').collect { it.isInteger() ? it.toInteger() : 0 }
+while (parts.size() < 3) { parts << 0 }
+def code = parts[0] * 10000 + parts[1] * 100 + parts[2]
+
+android {
+    namespace 'io.github.scouted444.fluxst'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'io.github.scouted444.fluxst'
+        minSdk 26
+        targetSdk 34
+        versionCode Math.max(code, 1)
+        versionName appVersion
+    }
+
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('KEYSTORE_PATH') ?: 'release.keystore')
+            storePassword System.getenv('KEYSTORE_PASSWORD')
+            keyAlias 'fluxst'
+            keyPassword System.getenv('KEYSTORE_PASSWORD')
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}

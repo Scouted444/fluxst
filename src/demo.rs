@@ -17,7 +17,7 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 16] = [
+const SCENES: [&str; 22] = [
     "chat-dark",
     "profile-card",
     "voice-channel",
@@ -33,6 +33,12 @@ const SCENES: [&str; 16] = [
     "server-members",
     "group-chat",
     "group-settings",
+    "m-channels",
+    "m-chat",
+    "m-members",
+    "m-dms",
+    "m-settings",
+    "m-settings-page",
     "login",
 ];
 
@@ -303,6 +309,13 @@ impl App {
             if d.scene == 0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1280.0, 800.0)));
             }
+            // phone-sized scenes
+            if SCENES[d.scene] == "m-channels" {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(412.0, 860.0)));
+            }
+            if SCENES[d.scene] == "login" {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1280.0, 800.0)));
+            }
             self.demo_scene(SCENES[d.scene]);
             d.scene_started = Some(now);
         }
@@ -348,6 +361,7 @@ impl App {
         self.settings_open = false;
         self.server_settings = None;
         self.group_edit = None;
+        self.st.m_open = false;
         self.switcher = None;
         self.screen = Screen::Main;
         match name {
@@ -418,6 +432,32 @@ impl App {
                     parse_user(&user("101", "mira", "Mira")),
                     parse_user(&user("105", "theo", "Theo")),
                 ]);
+            }
+            "m-channels" => {
+                self.cfg.prefs.theme = ThemeChoice::Dark;
+                self.composer.clear();
+                self.selected_guild = Some("200".into());
+                self.selected_channel = Some("301".into());
+                self.m_last_channel = self.selected_channel.clone();
+                self.mview = MView::Nav;
+            }
+            "m-chat" => {
+                self.composer = "on my way!".into();
+                self.mview = MView::Chat;
+            }
+            "m-members" => self.mview = MView::Members,
+            "m-dms" => {
+                self.composer.clear();
+                self.selected_guild = None;
+                self.selected_channel = Some("401".into());
+                self.m_last_channel = self.selected_channel.clone();
+                self.mview = MView::Nav;
+            }
+            "m-settings" => self.settings_open = true,
+            "m-settings-page" => {
+                self.settings_open = true;
+                self.st.page = crate::settings::Page::Appearance;
+                self.st.m_open = true;
             }
             "login" => self.screen = Screen::Login,
             _ => {}

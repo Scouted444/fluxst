@@ -28,6 +28,15 @@ pub(crate) mod server_settings;
 #[path = "group_ui.rs"]
 pub(crate) mod group_ui;
 
+/// Which screen a phone (or a narrow window) is showing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MView {
+    /// servers + channel list
+    Nav,
+    Chat,
+    Members,
+}
+
 #[derive(PartialEq)]
 pub(crate) enum Screen {
     Login,
@@ -160,6 +169,8 @@ pub struct App {
     pub(crate) settings_open: bool,
     pub(crate) server_settings: Option<server_settings::ServerSettings>,
     pub(crate) group_edit: Option<group_ui::GroupEdit>,
+    pub(crate) mview: MView,
+    m_last_channel: Option<String>,
     /// unsent composer text per channel
     drafts: HashMap<String, String>,
     /// newest message seen in each channel, for the "NEW" divider
@@ -265,6 +276,8 @@ impl App {
             settings_open: false,
             server_settings: None,
             group_edit: None,
+            mview: MView::Nav,
+            m_last_channel: None,
             drafts: HashMap::new(),
             seen: HashMap::new(),
             new_marker: None,
@@ -1847,9 +1860,14 @@ impl App {
         online.sort_by_key(|e| e.0.to_lowercase());
         offline.sort_by_key(|e| e.0.to_lowercase());
         let mut open_card: Option<String> = None;
+        let width = if self.compact(ctx) {
+            ctx.screen_rect().width()
+        } else {
+            232.0
+        };
         egui::SidePanel::right("members")
             .resizable(false)
-            .exact_width(232.0)
+            .exact_width(width)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_secondary)
@@ -2381,8 +2399,47 @@ impl App {
         }
     }
 
+    /// Phone layout: one screen at a time.
+    pub(crate) fn compact(&self, ctx: &egui::Context) -> bool {
+        crate::platform::MOBILE || ctx.screen_rect().width() < 640.0
+    }
+
+    /// Phone back button / Escape: step back one screen.
+    fn mobile_back(&mut self, ctx: &egui::Context) {
+        let back = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key, pressed: true, .. }
+                    if format!("{key:?}") == "BrowserBack"
+                        || (*key == egui::Key::Escape && !i.modifiers.any()))
+            })
+        });
+        if !back || ctx.memory(|m| m.any_popup_open()) {
+            return;
+        }
+        match self.mview {
+            MView::Members => self.mview = MView::Chat,
+            MView::Chat => self.mview = MView::Nav,
+            MView::Nav => {}
+        }
+    }
+
     fn main_ui(&mut self, ctx: &egui::Context) {
         let p = self.pal;
+        let compact = self.compact(ctx);
+        if compact {
+            if self.selected_channel != self.m_last_channel {
+                self.m_last_channel = self.selected_channel.clone();
+                if self.selected_channel.is_some() {
+                    self.mview = MView::Chat;
+                }
+            }
+            if self.selected_channel.is_none() {
+                self.mview = MView::Nav;
+            }
+            if self.switcher.is_none() && self.lightbox.is_none() && self.group_edit.is_none() {
+                self.mobile_back(ctx);
+            }
+        }
         self.switcher_ui(ctx);
         self.lightbox_ui(ctx);
         self.incoming_call_ui(ctx);
@@ -2496,8 +2553,10 @@ impl App {
                 });
         }
 
-        self.server_rail(ctx);
-        self.channel_sidebar(ctx);
+        if !compact || self.mview == MView::Nav {
+            self.server_rail(ctx);
+            self.channel_sidebar(ctx);
+        }
 
         if let Some((t, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(6) {
@@ -2513,6 +2572,9 @@ impl App {
             }
         }
 
+        if compact && self.mview == MView::Nav {
+            return;
+        }
         if self.selected_channel.is_none()
             && self.selected_guild.is_none()
             && self.show_members
@@ -2553,6 +2615,13 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if compact && back_button(ui, &p).clicked() {
+                        self.mview = if self.mview == MView::Members {
+                            MView::Chat
+                        } else {
+                            MView::Nav
+                        };
+                    }
                     let dm = channel.as_ref().filter(|c| c.guild_id.is_none());
                     if let Some(c) = dm {
                         let (ir, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -2637,7 +2706,15 @@ impl App {
                             )
                             .clicked()
                             {
-                                self.show_members = !on;
+                                if compact {
+                                    self.mview = if self.mview == MView::Members {
+                                        MView::Chat
+                                    } else {
+                                        MView::Members
+                                    };
+                                } else {
+                                    self.show_members = !on;
+                                }
                             }
                         }
                         let dm_like = channel
@@ -2748,7 +2825,8 @@ impl App {
             }
         }
 
-        if self.show_members && ctx.screen_rect().width() > 940.0 {
+        let members_view = compact && self.mview == MView::Members;
+        if (!compact && self.show_members && ctx.screen_rect().width() > 940.0) || members_view {
             match &channel {
                 Some(c) if c.guild_id.is_some() => {
                     let ids = self.guild_people(c.guild_id.as_deref().unwrap_or_default());
@@ -2763,6 +2841,9 @@ impl App {
                     self.member_list(ctx, ids, "Active now");
                 }
             }
+        }
+        if members_view {
+            return;
         }
 
         if channel.as_ref().map(|c| c.is_voice()).unwrap_or(false) {
@@ -3237,10 +3318,15 @@ impl App {
 
     fn channel_sidebar(&mut self, ctx: &egui::Context) {
         let p = self.pal;
-        egui::SidePanel::left("channels")
-            .resizable(true)
+        let compact = self.compact(ctx);
+        let mut panel = egui::SidePanel::left("channels")
+            .resizable(!compact)
             .default_width(240.0)
-            .width_range(180.0..=400.0)
+            .width_range(180.0..=400.0);
+        if compact {
+            panel = panel.exact_width((ctx.screen_rect().width() - 72.0).max(200.0));
+        }
+        panel
             .frame(egui::Frame::none().fill(p.bg_secondary))
             .show(ctx, |ui| {
                 self.user_area(ui);
@@ -3834,10 +3920,7 @@ impl App {
                                 "Attach files (or drag them onto the window)",
                             );
                             if attach.clicked() {
-                                if let Some(paths) = rfd::FileDialog::new()
-                                    .set_title("Attach files")
-                                    .pick_files()
-                                {
+                                if let Some(paths) = crate::platform::pick_files("Attach files") {
                                     self.ex.attachments.extend(paths);
                                 }
                             }
@@ -4182,7 +4265,7 @@ impl eframe::App for App {
             .map(|t| t.elapsed() > Duration::from_secs(2))
             .unwrap_or(true)
         {
-            self.ram = memory_stats::memory_stats().map(|m| m.physical_mem);
+            self.ram = crate::platform::memory_used();
             self.ram_checked = Some(Instant::now());
         }
 
@@ -4195,12 +4278,29 @@ impl eframe::App for App {
         self.fonts.enabled = self.cfg.prefs.extra_fonts;
         self.fonts.need(&self.composer);
         self.fonts.apply(ctx);
+        // phones: keep clear of the status bar, notch, home bar and keyboard
+        let (top, bottom) = crate::platform::insets(ctx);
+        if top > 0.5 {
+            egui::TopBottomPanel::top("safe_top")
+                .show_separator_line(false)
+                .exact_height(top)
+                .frame(egui::Frame::none().fill(self.pal.bg_rail))
+                .show(ctx, |_| {});
+        }
+        if bottom > 0.5 {
+            egui::TopBottomPanel::bottom("safe_bottom")
+                .show_separator_line(false)
+                .exact_height(bottom)
+                .frame(egui::Frame::none().fill(self.pal.bg_primary))
+                .show(ctx, |_| {});
+        }
         match self.screen {
             Screen::Main if self.settings_open => self.settings_ui(ctx),
             Screen::Main if self.server_settings.is_some() => self.server_settings_ui(ctx),
             Screen::Main => self.main_ui(ctx),
             _ => self.login_ui(ctx),
         }
+        crate::platform::sync_keyboard(ctx);
         self.presence_tick();
         if self.screen == Screen::Main && !self.settings_open {
             self.user_card_window(ctx);
@@ -4312,6 +4412,26 @@ const COMPOSER_EMOJI: f32 = 20.0;
 
 /// The round send button: grey when there's nothing to send, then it fills with
 /// the accent colour and the arrow slides in.
+/// A "<" back arrow for the phone layout.
+pub(crate) fn back_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let h = crate::anim::hover(
+        ui,
+        resp.id,
+        resp.hovered() || resp.is_pointer_button_down_on(),
+    );
+    if h > 0.0 {
+        ui.painter()
+            .circle_filled(r.center(), 16.0, crate::theme::fade(p.hover, h));
+    }
+    let c = crate::theme::lerp(p.text_muted, p.text_primary, h.max(0.6));
+    let s = Stroke::new(2.4, c);
+    let m = r.center() + Vec2::new(-3.0, 0.0);
+    ui.painter().line_segment([m, m + Vec2::new(7.0, -7.0)], s);
+    ui.painter().line_segment([m, m + Vec2::new(7.0, 7.0)], s);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn send_button(ui: &mut egui::Ui, p: &Palette, ready: bool) -> egui::Response {
     let sense = if ready {
         Sense::click()

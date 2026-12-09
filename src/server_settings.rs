@@ -62,6 +62,8 @@ pub(crate) struct ServerSettings {
     pub(crate) confirm: Option<Confirm>,
     flash: Option<(String, bool, Instant)>,
     loading: HashSet<String>,
+    /// phone layout: a page is open
+    m_open: bool,
 }
 
 impl ServerSettings {
@@ -88,6 +90,7 @@ impl ServerSettings {
             confirm: None,
             flash: None,
             loading: HashSet::new(),
+            m_open: false,
         }
     }
 }
@@ -520,90 +523,104 @@ impl App {
             }
         }
 
+        let compact = self.compact(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             let ss = self.server_settings.as_mut().unwrap();
             if ss.confirm.is_some() {
                 ss.confirm = None;
+            } else if compact && ss.m_open {
+                ss.m_open = false;
             } else {
                 self.server_settings = None;
                 return;
             }
         }
+        let m_open = self.server_settings.as_ref().map_or(false, |s| s.m_open);
+        let show_nav = !compact || !m_open;
+        let show_page = !compact || m_open;
 
         // ---- left nav
         let mut go: Option<SPage> = None;
         let mut leave = false;
         let mut delete = false;
-        egui::SidePanel::left("server_settings_nav")
-            .resizable(false)
-            .exact_width(232.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(p.bg_secondary)
-                    .inner_margin(Margin {
-                        left: 16.0,
-                        right: 10.0,
-                        top: 36.0,
-                        bottom: 10.0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    let tex = self.images.guild(&guild.id, guild.icon.as_deref(), 64);
-                    match tex {
-                        Some(t) => {
-                            egui::Image::new((t.id(), r.size()))
-                                .rounding(8.0)
-                                .paint_at(ui, r);
+        if show_nav {
+            egui::SidePanel::left("server_settings_nav")
+                .resizable(false)
+                .exact_width(if compact {
+                    ctx.screen_rect().width()
+                } else {
+                    232.0
+                })
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.bg_secondary)
+                        .inner_margin(Margin {
+                            left: 16.0,
+                            right: 10.0,
+                            top: 36.0,
+                            bottom: 10.0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        let tex = self.images.guild(&guild.id, guild.icon.as_deref(), 64);
+                        match tex {
+                            Some(t) => {
+                                egui::Image::new((t.id(), r.size()))
+                                    .rounding(8.0)
+                                    .paint_at(ui, r);
+                            }
+                            None => {
+                                ui.painter().rect_filled(r, 8.0, p.rail_item);
+                                ui.painter().text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    initials(&guild.name),
+                                    crate::fonts::bold(10.0),
+                                    p.text_primary,
+                                );
+                            }
                         }
-                        None => {
-                            ui.painter().rect_filled(r, 8.0, p.rail_item);
-                            ui.painter().text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                initials(&guild.name),
-                                crate::fonts::bold(10.0),
-                                p.text_primary,
-                            );
+                        ui.label(
+                            RichText::new(truncate(&guild.name, 20).to_uppercase())
+                                .font(crate::fonts::bold(11.5))
+                                .color(p.text_faint),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    for (pg, icon, label) in [
+                        (SPage::Overview, Icon::Info, "Overview"),
+                        (SPage::Roles, Icon::Sparkle, "Roles"),
+                        (SPage::Members, Icon::Users, "Members"),
+                        (SPage::Channels, Icon::Hash, "Channels"),
+                        (SPage::Invites, Icon::Link, "Invites"),
+                        (SPage::Bans, Icon::Lock, "Bans"),
+                    ] {
+                        if nav_item(ui, &p, icon, label, page == pg, false).clicked() {
+                            go = Some(pg);
                         }
                     }
-                    ui.label(
-                        RichText::new(truncate(&guild.name, 20).to_uppercase())
-                            .font(crate::fonts::bold(11.5))
-                            .color(p.text_faint),
-                    );
+                    ui.add_space(8.0);
+                    let (r, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, p.border);
+                    ui.add_space(8.0);
+                    if owner {
+                        if nav_item(ui, &p, Icon::Trash, "Delete Server", false, true).clicked() {
+                            delete = true;
+                        }
+                    } else if nav_item(ui, &p, Icon::Logout, "Leave Server", false, true).clicked()
+                    {
+                        leave = true;
+                    }
                 });
-                ui.add_space(8.0);
-                for (pg, icon, label) in [
-                    (SPage::Overview, Icon::Info, "Overview"),
-                    (SPage::Roles, Icon::Sparkle, "Roles"),
-                    (SPage::Members, Icon::Users, "Members"),
-                    (SPage::Channels, Icon::Hash, "Channels"),
-                    (SPage::Invites, Icon::Link, "Invites"),
-                    (SPage::Bans, Icon::Lock, "Bans"),
-                ] {
-                    if nav_item(ui, &p, icon, label, page == pg, false).clicked() {
-                        go = Some(pg);
-                    }
-                }
-                ui.add_space(8.0);
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(r, 0.0, p.border);
-                ui.add_space(8.0);
-                if owner {
-                    if nav_item(ui, &p, Icon::Trash, "Delete Server", false, true).clicked() {
-                        delete = true;
-                    }
-                } else if nav_item(ui, &p, Icon::Logout, "Leave Server", false, true).clicked() {
-                    leave = true;
-                }
-            });
+        }
         if let Some(pg) = go {
             let ss = self.server_settings.as_mut().unwrap();
             ss.page = pg;
             ss.member_open = None;
+            ss.m_open = true;
         }
         if leave {
             self.server_settings.as_mut().unwrap().confirm = Some(Confirm::Leave);
@@ -614,63 +631,84 @@ impl App {
 
         // ---- page
         let mut close = false;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
-                left: 40.0,
-                right: 24.0,
-                top: 36.0,
-                bottom: 0.0,
-            }))
-            .show(ctx, |ui| {
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.max_rect().right() - 44.0, ui.max_rect().top()),
-                    Vec2::splat(36.0),
-                );
-                let cr = ui.interact(close_rect, egui::Id::new("ss_close"), Sense::click());
-                let h = crate::anim::hover(ui, cr.id, cr.hovered());
-                ui.painter().circle_stroke(
-                    close_rect.center(),
-                    16.0,
-                    Stroke::new(2.0, crate::theme::lerp(p.text_faint, p.text_primary, h)),
-                );
-                icons::paint(
-                    ui.painter(),
-                    egui::Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
-                    Icon::Close,
-                    crate::theme::lerp(p.text_muted, p.text_primary, h),
-                );
-                ui.painter().text(
-                    close_rect.center_bottom() + Vec2::new(0.0, 10.0),
-                    Align2::CENTER_CENTER,
-                    "ESC",
-                    FontId::proportional(10.0),
-                    p.text_faint,
-                );
-                if cr.clicked() {
-                    close = true;
-                }
-                let mut content = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(ui.max_rect().with_max_x(ui.max_rect().right() - 60.0))
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                let ui = &mut content;
-                ui.set_max_width(ui.available_width().min(820.0));
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() - 18.0);
-                        match page {
-                            SPage::Overview => self.ss_overview(ui, &guild),
-                            SPage::Roles => self.ss_roles(ui, &gid),
-                            SPage::Members => self.ss_members(ui, &guild),
-                            SPage::Channels => self.ss_channels(ui, &guild),
-                            SPage::Invites => self.ss_invites(ui, &guild),
-                            SPage::Bans => self.ss_bans(ui, &gid),
-                        }
-                        ui.add_space(90.0);
-                    });
-            });
+        let mut back = false;
+        if show_page {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
+                    left: if compact { 14.0 } else { 40.0 },
+                    right: if compact { 8.0 } else { 24.0 },
+                    top: if compact { 12.0 } else { 36.0 },
+                    bottom: 0.0,
+                }))
+                .show(ctx, |ui| {
+                    if compact {
+                        ui.horizontal(|ui| {
+                            if crate::app::back_button(ui, &p).clicked() {
+                                back = true;
+                            }
+                            ui.label(
+                                RichText::new(truncate(&guild.name, 28))
+                                    .font(crate::fonts::bold(15.0))
+                                    .color(p.text_muted),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().right() - 44.0, ui.max_rect().top()),
+                        Vec2::splat(36.0),
+                    );
+                    let cr = ui.interact(close_rect, egui::Id::new("ss_close"), Sense::click());
+                    let h = crate::anim::hover(ui, cr.id, cr.hovered());
+                    ui.painter().circle_stroke(
+                        close_rect.center(),
+                        16.0,
+                        Stroke::new(2.0, crate::theme::lerp(p.text_faint, p.text_primary, h)),
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
+                        Icon::Close,
+                        crate::theme::lerp(p.text_muted, p.text_primary, h),
+                    );
+                    ui.painter().text(
+                        close_rect.center_bottom() + Vec2::new(0.0, 10.0),
+                        Align2::CENTER_CENTER,
+                        "ESC",
+                        FontId::proportional(10.0),
+                        p.text_faint,
+                    );
+                    if cr.clicked() {
+                        close = true;
+                    }
+                    let mut content = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(ui.max_rect().with_max_x(
+                                ui.max_rect().right() - if compact { 0.0 } else { 60.0 },
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    let ui = &mut content;
+                    ui.set_max_width(ui.available_width().min(820.0));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width() - 18.0);
+                            match page {
+                                SPage::Overview => self.ss_overview(ui, &guild),
+                                SPage::Roles => self.ss_roles(ui, &gid),
+                                SPage::Members => self.ss_members(ui, &guild),
+                                SPage::Channels => self.ss_channels(ui, &guild),
+                                SPage::Invites => self.ss_invites(ui, &guild),
+                                SPage::Bans => self.ss_bans(ui, &gid),
+                            }
+                            ui.add_space(90.0);
+                        });
+                });
+        }
+        if back {
+            self.server_settings.as_mut().unwrap().m_open = false;
+        }
         if close {
             self.server_settings = None;
             return;

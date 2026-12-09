@@ -127,6 +127,8 @@ pub struct SettingsState {
     danger_confirm: String,
     delete_messages: bool,
     confirm_logout: bool,
+    /// phone layout: a page is open (otherwise the page list fills the screen)
+    pub m_open: bool,
 }
 
 impl SettingsState {
@@ -314,11 +316,7 @@ fn mask_email(email: &str) -> String {
 }
 
 pub(crate) fn pick_avatar() -> Result<Option<(String, String)>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Choose an avatar")
-        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
-        .pick_file()
-    else {
+    let Some(path) = crate::platform::pick_image("Choose an avatar") else {
         return Ok(None);
     };
     let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read that file: {e}"))?;
@@ -353,160 +351,192 @@ pub(crate) fn pick_avatar() -> Result<Option<(String, String)>, String> {
 impl App {
     pub(crate) fn settings_ui(&mut self, ctx: &egui::Context) {
         let p = self.pal;
+        let compact = self.compact(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.st.sudo.is_none()
             && self.st.danger.is_none()
         {
-            self.settings_open = false;
-            return;
+            if compact && self.st.m_open {
+                self.st.m_open = false;
+            } else {
+                self.settings_open = false;
+                return;
+            }
         }
+        let show_nav = !compact || !self.st.m_open;
+        let show_page = !compact || self.st.m_open;
 
         // left navigation
-        egui::SidePanel::left("settings_nav")
-            .resizable(false)
-            .exact_width(220.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(p.bg_secondary)
-                    .inner_margin(Margin {
-                        left: 16.0,
-                        right: 10.0,
-                        top: 40.0,
-                        bottom: 10.0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let group = |ui: &mut egui::Ui, t: &str| {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("  {t}"))
-                                .small()
-                                .strong()
-                                .color(p.text_faint),
+        if show_nav {
+            egui::SidePanel::left("settings_nav")
+                .resizable(false)
+                .exact_width(if compact {
+                    ctx.screen_rect().width()
+                } else {
+                    220.0
+                })
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.bg_secondary)
+                        .inner_margin(Margin {
+                            left: 16.0,
+                            right: 10.0,
+                            top: 40.0,
+                            bottom: 10.0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let group = |ui: &mut egui::Ui, t: &str| {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("  {t}"))
+                                    .small()
+                                    .strong()
+                                    .color(p.text_faint),
+                            );
+                            ui.add_space(2.0);
+                        };
+                        group(ui, "USER SETTINGS");
+                        self.nav_item(ui, Page::MyAccount, "My Account");
+                        self.nav_item(ui, Page::Profile, "Profile");
+                        ui.add_space(8.0);
+                        group(ui, "APP SETTINGS");
+                        self.nav_item(ui, Page::Appearance, "Appearance");
+                        self.nav_item(ui, Page::Chat, "Chat");
+                        self.nav_item(ui, Page::Activity, "Activity");
+                        self.nav_item(ui, Page::Performance, "Performance");
+                        self.nav_item(ui, Page::About, "About Fluxst");
+                        ui.add_space(8.0);
+                        let (r, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 1.0),
+                            Sense::hover(),
                         );
-                        ui.add_space(2.0);
-                    };
-                    group(ui, "USER SETTINGS");
-                    self.nav_item(ui, Page::MyAccount, "My Account");
-                    self.nav_item(ui, Page::Profile, "Profile");
-                    ui.add_space(8.0);
-                    group(ui, "APP SETTINGS");
-                    self.nav_item(ui, Page::Appearance, "Appearance");
-                    self.nav_item(ui, Page::Chat, "Chat");
-                    self.nav_item(ui, Page::Activity, "Activity");
-                    self.nav_item(ui, Page::Performance, "Performance");
-                    self.nav_item(ui, Page::About, "About Fluxst");
-                    ui.add_space(8.0);
-                    let (r, _) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().rect_filled(r, 0.0, p.border);
-                    ui.add_space(8.0);
-                    let (rect, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                    let h = crate::anim::hover(ui, resp.id, resp.hovered());
-                    if h > 0.0 {
-                        ui.painter()
-                            .rect_filled(rect, 6.0, p.danger.linear_multiply(0.15 * h));
+                        ui.painter().rect_filled(r, 0.0, p.border);
+                        ui.add_space(8.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 34.0),
+                            Sense::click(),
+                        );
+                        let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                        if h > 0.0 {
+                            ui.painter()
+                                .rect_filled(rect, 6.0, p.danger.linear_multiply(0.15 * h));
+                        }
+                        crate::icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 18.0 + 3.0 * h, rect.center().y),
+                                Vec2::splat(16.0),
+                            ),
+                            crate::icons::Icon::Logout,
+                            p.danger,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 36.0 + 3.0 * h, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Log Out",
+                            egui::FontId::proportional(15.0),
+                            p.danger,
+                        );
+                        if resp.clicked() {
+                            self.st.confirm_logout = true;
+                        }
+                    });
+                });
+        }
+
+        if show_page {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
+                    left: if compact { 14.0 } else { 40.0 },
+                    right: if compact { 10.0 } else { 24.0 },
+                    top: if compact { 12.0 } else { 40.0 },
+                    bottom: 20.0,
+                }))
+                .show(ctx, |ui| {
+                    if compact {
+                        ui.horizontal(|ui| {
+                            if crate::app::back_button(ui, &p).clicked() {
+                                self.st.m_open = false;
+                            }
+                            ui.label(
+                                RichText::new("Settings")
+                                    .font(crate::fonts::bold(15.0))
+                                    .color(p.text_muted),
+                            );
+                        });
+                        ui.add_space(6.0);
                     }
+                    // close button
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().right() - 44.0, ui.max_rect().top() - 4.0),
+                        Vec2::splat(36.0),
+                    );
+                    let close =
+                        ui.interact(close_rect, egui::Id::new("settings_close"), Sense::click());
+                    ui.painter().circle_stroke(
+                        close_rect.center(),
+                        16.0,
+                        Stroke::new(
+                            2.0,
+                            if close.hovered() {
+                                p.text_primary
+                            } else {
+                                p.text_faint
+                            },
+                        ),
+                    );
                     crate::icons::paint(
                         ui.painter(),
-                        egui::Rect::from_center_size(
-                            egui::pos2(rect.left() + 18.0 + 3.0 * h, rect.center().y),
-                            Vec2::splat(16.0),
-                        ),
-                        crate::icons::Icon::Logout,
-                        p.danger,
+                        egui::Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
+                        crate::icons::Icon::Close,
+                        p.text_muted,
                     );
                     ui.painter().text(
-                        egui::pos2(rect.left() + 36.0 + 3.0 * h, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "Log Out",
-                        egui::FontId::proportional(15.0),
-                        p.danger,
+                        close_rect.center_bottom() + Vec2::new(0.0, 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        "ESC",
+                        egui::FontId::proportional(10.0),
+                        p.text_faint,
                     );
-                    if resp.clicked() {
-                        self.st.confirm_logout = true;
+                    if close.clicked() {
+                        self.settings_open = false;
                     }
-                });
-            });
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(p.bg_primary).inner_margin(Margin {
-                left: 40.0,
-                right: 24.0,
-                top: 40.0,
-                bottom: 20.0,
-            }))
-            .show(ctx, |ui| {
-                // close button
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.max_rect().right() - 44.0, ui.max_rect().top() - 4.0),
-                    Vec2::splat(36.0),
-                );
-                let close =
-                    ui.interact(close_rect, egui::Id::new("settings_close"), Sense::click());
-                ui.painter().circle_stroke(
-                    close_rect.center(),
-                    16.0,
-                    Stroke::new(
-                        2.0,
-                        if close.hovered() {
-                            p.text_primary
-                        } else {
-                            p.text_faint
-                        },
-                    ),
-                );
-                crate::icons::paint(
-                    ui.painter(),
-                    egui::Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
-                    crate::icons::Icon::Close,
-                    p.text_muted,
-                );
-                ui.painter().text(
-                    close_rect.center_bottom() + Vec2::new(0.0, 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    "ESC",
-                    egui::FontId::proportional(10.0),
-                    p.text_faint,
-                );
-                if close.clicked() {
-                    self.settings_open = false;
-                }
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(680.0_f32.min(ui.available_width() - 60.0));
-                        if let Some((msg, ok, at)) = &self.st.message {
-                            if at.elapsed().as_secs() < 8 {
-                                let color = if *ok { p.success } else { p.danger };
-                                egui::Frame::none()
-                                    .fill(color.linear_multiply(0.18))
-                                    .stroke(Stroke::new(1.0, color))
-                                    .rounding(6.0)
-                                    .inner_margin(Margin::symmetric(12.0, 8.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(RichText::new(msg).color(p.text_primary));
-                                    });
-                                ui.add_space(12.0);
-                                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(680.0_f32.min(ui.available_width() - 60.0));
+                            if let Some((msg, ok, at)) = &self.st.message {
+                                if at.elapsed().as_secs() < 8 {
+                                    let color = if *ok { p.success } else { p.danger };
+                                    egui::Frame::none()
+                                        .fill(color.linear_multiply(0.18))
+                                        .stroke(Stroke::new(1.0, color))
+                                        .rounding(6.0)
+                                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(RichText::new(msg).color(p.text_primary));
+                                        });
+                                    ui.add_space(12.0);
+                                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                                }
                             }
-                        }
-                        match self.st.page {
-                            Page::MyAccount => self.page_account(ui),
-                            Page::Profile => self.page_profile(ui),
-                            Page::Appearance => self.page_appearance(ui),
-                            Page::Chat => self.page_chat(ui),
-                            Page::Performance => self.page_performance(ui),
-                            Page::Activity => self.page_activity(ui),
-                            Page::About => self.page_about(ui),
-                        }
-                        ui.add_space(40.0);
-                    });
-            });
+                            match self.st.page {
+                                Page::MyAccount => self.page_account(ui),
+                                Page::Profile => self.page_profile(ui),
+                                Page::Appearance => self.page_appearance(ui),
+                                Page::Chat => self.page_chat(ui),
+                                Page::Performance => self.page_performance(ui),
+                                Page::Activity => self.page_activity(ui),
+                                Page::About => self.page_about(ui),
+                            }
+                            ui.add_space(40.0);
+                        });
+                });
+        }
 
         self.sudo_window(ctx);
         self.danger_window(ctx);
@@ -561,6 +591,7 @@ impl App {
         );
         if resp.clicked() {
             self.st.page = page;
+            self.st.m_open = true;
         }
     }
 
