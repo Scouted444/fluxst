@@ -583,7 +583,7 @@ impl App {
                             }
                         }
                         ui.label(
-                            RichText::new(truncate(&guild.name, 20).to_uppercase())
+                            RichText::new(truncate(&guild.name, 20))
                                 .font(crate::fonts::bold(11.5))
                                 .color(p.text_faint),
                         );
@@ -591,7 +591,7 @@ impl App {
                     ui.add_space(8.0);
                     for (pg, icon, label) in [
                         (SPage::Overview, Icon::Info, "Overview"),
-                        (SPage::Roles, Icon::Sparkle, "Roles"),
+                        (SPage::Roles, Icon::Crown, "Roles"),
                         (SPage::Members, Icon::Users, "Members"),
                         (SPage::Channels, Icon::Hash, "Channels"),
                         (SPage::Invites, Icon::Link, "Invites"),
@@ -1056,17 +1056,14 @@ impl App {
                 };
                 let everyone = e.id == gid;
                 ui.label(
-                    RichText::new(
-                        format!(
-                            "EDIT ROLE — {}",
-                            if everyone {
-                                "@everyone"
-                            } else {
-                                e.name.as_str()
-                            }
-                        )
-                        .to_uppercase(),
-                    )
+                    RichText::new(format!(
+                        "Edit role — {}",
+                        if everyone {
+                            "@everyone"
+                        } else {
+                            e.name.as_str()
+                        }
+                    ))
                     .font(crate::fonts::bold(12.0))
                     .color(p.text_muted),
                 );
@@ -1154,7 +1151,7 @@ impl App {
                         group = *g;
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new(format!("{} PERMISSIONS", g.to_uppercase()))
+                            RichText::new(format!("{g} permissions"))
                                 .font(crate::fonts::bold(12.0))
                                 .color(p.text_primary),
                         );
@@ -1773,7 +1770,7 @@ impl App {
             ui.painter().text(
                 egui::pos2(x, rect.center().y),
                 Align2::LEFT_CENTER,
-                c.name.to_uppercase(),
+                c.name.clone(),
                 crate::fonts::bold(12.0),
                 p.text_faint,
             );
@@ -2349,12 +2346,12 @@ fn nav_item(
     } else {
         crate::theme::lerp(p.text_muted, p.text_primary, h.max(sel))
     };
-    let x = rect.left() + 10.0 + 3.0 * h;
+    let x = rect.left() + 10.0;
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)),
         icon,
-        if selected { p.brand_light } else { color },
+        color,
     );
     ui.painter().text(
         egui::pos2(x + 26.0, rect.center().y),

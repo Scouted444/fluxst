@@ -360,7 +360,7 @@ impl App {
                                                 egui::pos2(x + 7.0, rect.center().y - 8.0),
                                                 Vec2::splat(13.0),
                                             ),
-                                            Icon::Sparkle,
+                                            Icon::Crown,
                                             Color32::from_rgb(0xf0, 0xb2, 0x32),
                                         );
                                     }
@@ -447,7 +447,7 @@ impl App {
                                         if icons::button(
                                             &mut btns,
                                             &p,
-                                            Icon::Sparkle,
+                                            Icon::Crown,
                                             15.0,
                                             "Make group owner",
                                         )

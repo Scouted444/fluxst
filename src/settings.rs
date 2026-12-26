@@ -218,10 +218,9 @@ pub(crate) fn section_title(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 pub(crate) fn field_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(
-        RichText::new(text.to_uppercase())
-            .small()
-            .strong()
-            .color(p.text_muted),
+        RichText::new(text)
+            .font(crate::fonts::bold(14.0))
+            .color(p.text_soft),
     );
 }
 
@@ -391,17 +390,16 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(format!("  {t}"))
-                                    .small()
-                                    .strong()
-                                    .color(p.text_faint),
+                                    .font(crate::fonts::bold(13.0))
+                                    .color(p.text_soft),
                             );
                             ui.add_space(2.0);
                         };
-                        group(ui, "USER SETTINGS");
+                        group(ui, "User Settings");
                         self.nav_item(ui, Page::MyAccount, "My Account");
                         self.nav_item(ui, Page::Profile, "Profile");
                         ui.add_space(8.0);
-                        group(ui, "APP SETTINGS");
+                        group(ui, "App Settings");
                         self.nav_item(ui, Page::Appearance, "Appearance");
                         self.nav_item(ui, Page::Chat, "Chat");
                         self.nav_item(ui, Page::Activity, "Activity");
@@ -554,12 +552,6 @@ impl App {
         if sel > 0.0 {
             ui.painter()
                 .rect_filled(rect, 6.0, crate::theme::fade(p.selected, sel));
-            // accent bar slides in on the selected page
-            let bar = egui::Rect::from_min_size(
-                rect.left_top() + Vec2::new(0.0, rect.height() * (1.0 - sel) / 2.0 + 6.0),
-                Vec2::new(3.0, (rect.height() - 12.0) * sel),
-            );
-            ui.painter().rect_filled(bar, 2.0, p.brand);
         }
         if h > 0.0 && !selected {
             ui.painter()
@@ -575,18 +567,18 @@ impl App {
             Page::Performance => Icon::Gauge,
             Page::About => Icon::Info,
         };
-        let x = rect.left() + 10.0 + 3.0 * h;
+        let x = rect.left() + 10.0;
         crate::icons::paint(
             ui.painter(),
-            egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+            egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(18.0)),
             icon,
-            if selected { p.brand_light } else { color },
+            color,
         );
         ui.painter().text(
             egui::pos2(x + 26.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(15.0),
+            crate::fonts::medium(15.0),
             color,
         );
         if resp.clicked() {

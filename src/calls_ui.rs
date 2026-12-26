@@ -462,13 +462,15 @@ impl App {
         let mut leave = false;
         let mut cam = false;
         let mut open = false;
-        egui::TopBottomPanel::bottom("voice_box")
-            .frame(
-                egui::Frame::none()
-                    .fill(p.bg_secondary_alt)
-                    .inner_margin(Margin::symmetric(10.0, 8.0)),
-            )
-            .show_inside(ui, |ui| {
+        egui::Frame::none()
+            .inner_margin(Margin {
+                left: 14.0,
+                right: 8.0,
+                top: 8.0,
+                bottom: 8.0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -492,7 +494,7 @@ impl App {
                                     col,
                                 );
                             }
-                            ui.label(RichText::new(txt).font(crate::fonts::bold(13.0)).color(col));
+                            ui.label(RichText::new(txt).font(crate::fonts::bold(14.0)).color(col));
                             ui.label(
                                 RichText::new(clock_long(elapsed))
                                     .size(11.0)
@@ -550,6 +552,10 @@ impl App {
                     });
                 });
             });
+        let line = ui
+            .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+            .0;
+        ui.painter().rect_filled(line, 0.0, p.divider);
         if leave {
             self.leave_voice();
         } else if cam {
@@ -572,7 +578,7 @@ impl App {
         if slashed_button(
             ui,
             &p,
-            Icon::Headphones,
+            Icon::Speaker,
             deaf,
             if deaf { "Undeafen" } else { "Deafen" },
         )
@@ -628,7 +634,7 @@ impl App {
                 egui::pos2(av.right() + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 truncate(&name, 20),
-                FontId::proportional(13.5),
+                crate::fonts::medium(14.0),
                 if speaking.contains(&vs.user_id) {
                     p.text_primary
                 } else {
@@ -644,13 +650,12 @@ impl App {
                 if on {
                     let r = egui::Rect::from_center_size(
                         egui::pos2(x, rect.center().y),
-                        Vec2::splat(13.0),
+                        Vec2::splat(16.0),
                     );
                     if icon == Icon::Video {
                         icons::paint(ui.painter(), r, icon, p.text_muted);
                     } else {
-                        icons::paint(ui.painter(), r, icon, p.danger);
-                        slash(ui.painter(), r, p.danger);
+                        icons::paint(ui.painter(), r, off_icon(icon), p.text_faint);
                     }
                     x -= 18.0;
                 }
@@ -921,8 +926,7 @@ impl App {
                     } else {
                         Icon::Mic
                     };
-                    icons::paint(ui.painter(), ir, icon, p.danger);
-                    slash(ui.painter(), ir, p.danger);
+                    icons::paint(ui.painter(), ir, off_icon(icon), p.danger);
                 }
             }
             if self.active.is_some() {
@@ -1050,18 +1054,16 @@ pub(crate) fn clock_long(secs: f32) -> String {
     }
 }
 
-/// A diagonal line through an icon ("off").
-pub(crate) fn slash(painter: &egui::Painter, r: egui::Rect, color: Color32) {
-    painter.line_segment(
-        [
-            r.left_top() + Vec2::splat(1.0),
-            r.right_bottom() - Vec2::splat(1.0),
-        ],
-        Stroke::new((r.width() * 0.12).max(1.5), color),
-    );
+/// The crossed-out version of an icon.
+fn off_icon(icon: Icon) -> Icon {
+    match icon {
+        Icon::Mic => Icon::MicOff,
+        Icon::Speaker | Icon::Headphones => Icon::SpeakerOff,
+        other => other,
+    }
 }
 
-/// Small icon button that shows a red slash when `off`.
+/// Small icon button that turns red and crossed out when `off`.
 pub(crate) fn slashed_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -1069,20 +1071,16 @@ pub(crate) fn slashed_button(
     off: bool,
     tip: &str,
 ) -> egui::Response {
-    let resp = icons::button_colored(
+    icons::button_colored(
         ui,
         p,
-        icon,
-        18.0,
+        if off { off_icon(icon) } else { icon },
+        20.0,
         tip,
-        if off { p.danger } else { p.text_muted },
+        if off { p.danger } else { p.text_soft },
         if off { p.danger } else { p.text_primary },
         true,
-    );
-    if off {
-        slash(ui.painter(), resp.rect.shrink(7.0), p.danger);
-    }
-    resp
+    )
 }
 
 /// Big round call button.
@@ -1130,10 +1128,10 @@ pub(crate) fn toggle_round(
     off: bool,
     tip: &str,
 ) -> egui::Response {
-    let resp = round_button(
+    round_button(
         ui,
         p,
-        icon,
+        if off { off_icon(icon) } else { icon },
         if off {
             p.danger
         } else {
@@ -1141,13 +1139,5 @@ pub(crate) fn toggle_round(
         },
         tip,
         52.0,
-    );
-    if off {
-        slash(
-            ui.painter(),
-            egui::Rect::from_center_size(resp.rect.center(), Vec2::splat(22.0)),
-            Color32::WHITE,
-        );
-    }
-    resp
+    )
 }

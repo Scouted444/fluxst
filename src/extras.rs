@@ -1025,8 +1025,13 @@ impl App {
                                     copy_id =
                                         icons::menu_item(ui, &p, Icon::Copy, "Copy Server ID")
                                             .clicked();
-                                    leave = icons::menu_item(ui, &p, Icon::Logout, "Leave Server")
-                                        .clicked();
+                                    leave = icons::menu_item_danger(
+                                        ui,
+                                        &p,
+                                        Icon::Logout,
+                                        "Leave Server",
+                                    )
+                                    .clicked();
                                 });
                         });
                     if invite {
@@ -1074,28 +1079,33 @@ impl App {
 
 /// Button at the bottom of the server rail.
 pub fn rail_plus(ui: &mut egui::Ui, p: &Palette) -> bool {
-    let size = 48.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let (slot, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
     let h = crate::anim::hover(ui, resp.id, resp.hovered());
-    let fill = crate::theme::lerp(p.rail_item, p.success, h);
-    let rounding = size / 2.0 - (size / 2.0 - 16.0) * h;
-    ui.painter()
-        .rect_filled(rect, Rounding::same(rounding), fill);
-    // the plus turns a quarter as you hover
-    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0));
-    let a = h * std::f32::consts::FRAC_PI_2;
-    let (s, c) = a.sin_cos();
-    let color = crate::theme::lerp(p.success, Color32::WHITE, h);
-    let stroke = egui::Stroke::new(2.4, color);
-    let half = r.width() / 2.0;
-    for (dx, dy) in [(c * half, s * half), (-s * half, c * half)] {
-        ui.painter().line_segment(
-            [
-                r.center() + Vec2::new(dx, dy),
-                r.center() - Vec2::new(dx, dy),
-            ],
-            stroke,
-        );
+    let c = slot.center();
+    // a dashed ring, like an empty slot waiting for a server
+    let ring = crate::theme::lerp(
+        crate::theme::lerp(p.bg_secondary, p.text_muted, 0.35),
+        p.text_primary,
+        h,
+    );
+    let n = 14;
+    let step = std::f32::consts::TAU / n as f32;
+    for i in 0..n {
+        let a0 = i as f32 * step;
+        let pts: Vec<egui::Pos2> = (0..=5)
+            .map(|k| {
+                let a = a0 + step * 0.58 * k as f32 / 5.0;
+                c + Vec2::new(a.cos(), a.sin()) * 21.0
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(pts, egui::Stroke::new(2.0, ring)));
     }
+    crate::icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(c, Vec2::splat(20.0)),
+        crate::icons::Icon::Plus,
+        p.text_primary,
+    );
     resp.on_hover_text("Add a Server").clicked()
 }

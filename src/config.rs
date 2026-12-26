@@ -24,6 +24,9 @@ pub struct Prefs {
     pub show_typing: bool,
     pub max_messages: usize,
     pub max_channels: usize,
+    /// saved under a new name: it became opt-in when the look moved closer to
+    /// the official app, which has no such bar
+    #[serde(rename = "status_bar")]
     pub show_status_bar: bool,
     /// app accent colour override (None = the theme's own)
     pub accent: Option<[u8; 3]>,
@@ -91,7 +94,7 @@ impl Default for Prefs {
             show_typing: true,
             max_messages: 300,
             max_channels: 12,
-            show_status_bar: true,
+            show_status_bar: false,
             accent: None,
             emoji_style: EmojiStyle::Twemoji,
             animations: true,

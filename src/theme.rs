@@ -57,6 +57,8 @@ struct DarkSpec {
     depth: f32,
     brand: (f32, f32, f32),
     black: bool,
+    /// the near-black "Coal" scale
+    coal: bool,
 }
 
 /// How a light theme is built.
@@ -85,12 +87,18 @@ pub struct Palette {
     /// hover highlight on the chat background
     pub hover_chat: Color32,
     pub border: Color32,
+    /// hairlines between panels
+    pub divider: Color32,
+    /// attachments, embeds and other cards in chat
+    pub card: Color32,
     pub code_bg: Color32,
     pub brand: Color32,
     pub brand_light: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_chat: Color32,
+    /// a step brighter than muted: header icons, group labels
+    pub text_soft: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
     pub link: Color32,
@@ -129,13 +137,16 @@ impl Palette {
             depth,
             brand,
             black: false,
+            coal: false,
         };
         let mut pal = match choice {
             ThemeChoice::Dark => {
                 Self::dark(dark(258.0, 10.0, 1.0, (242.0, 70.0, 55.0)), saturation)
             }
             ThemeChoice::Coal => {
-                Self::dark(dark(258.0, 10.0, 0.55, (242.0, 70.0, 55.0)), saturation)
+                let mut spec = dark(258.0, 10.0, 1.0, (242.0, 70.0, 55.0));
+                spec.coal = true;
+                Self::dark(spec, saturation)
             }
             ThemeChoice::Midnight => {
                 Self::dark(dark(222.0, 32.0, 0.85, (217.0, 91.0, 60.0)), saturation)
@@ -162,6 +173,7 @@ impl Palette {
                     depth: 0.42,
                     brand: (242.0, 70.0, 58.0),
                     black: true,
+                    coal: false,
                 },
                 saturation,
             ),
@@ -199,60 +211,53 @@ impl Palette {
         let h = sp.hue;
         let t = sp.tint;
         let c = |h, s, l| hsla(h, s, l, 1.0, sat);
-        let ca = |h, s, l, a| hsla(h, s, l, a, sat);
-        let d = |l: f32| (l * sp.depth).max(0.0);
         let (bh, bs, bl) = sp.brand;
+        // The official app's surface scale: lightness runs from 5 to 24 and each
+        // surface sits at a fixed spot on an ease-out curve. Everything around
+        // the chat shares one flat surface, split by hairlines.
+        let (lo, hi) = if sp.coal {
+            (1.0, 12.0)
+        } else {
+            (5.0 * sp.depth, 24.0 * sp.depth)
+        };
+        let at = |pos: f32| lo + (hi - lo) * (1.0 - (1.0 - pos) * (1.0 - pos));
+        let (side, chat) = if sp.black {
+            (0.0, 0.0)
+        } else if sp.coal {
+            (lo, lo)
+        } else {
+            (at(0.16), at(0.22))
+        };
+        // a white overlay of strength `a` on lightness `l`
+        let over = |l: f32, a: f32| c(h, t, l + (100.0 - l) * a);
         Palette {
             light: false,
-            // layered like Discord/Fluxer: the chat is the lightest surface,
-            // the channel list a step darker, the server rail darkest
-            bg_primary: if sp.black {
-                Color32::BLACK
-            } else {
-                c(h, t, d(12.6))
-            },
-            bg_secondary: if sp.black {
-                c(h, t, 4.0)
-            } else {
-                c(h, t, d(10.0))
-            },
-            bg_secondary_alt: if sp.black {
-                c(h, t, 7.0)
-            } else {
-                c(h, t, d(9.2))
-            },
-            bg_tertiary: c(h, t, d(18.5).max(10.0)),
-            bg_textarea: c(h, t, d(16.4).max(8.0)),
-            bg_header: c(h, t, d(22.0).max(12.0)),
-            rail_item: c(h, t, d(14.8).max(8.0)),
-            bg_rail: if sp.black {
-                Color32::BLACK
-            } else {
-                c(h, t, d(6.8))
-            },
-            bg_user: if sp.black {
-                c(h, t, 3.0)
-            } else {
-                c(h, t, d(8.2))
-            },
-            hover: c(h, t, d(13.6).max(8.0)),
-            selected: c(h, t, d(17.8).max(11.0)),
-            hover_chat: if sp.black {
-                c(h, t, 5.0)
-            } else {
-                c(h, t, d(11.4))
-            },
-            border: ca(h, t, 2.0, 0.55),
-            code_bg: c(h, t, d(9.0).max(4.0)),
+            bg_primary: c(h, t, chat),
+            bg_secondary: c(h, t, side),
+            bg_secondary_alt: c(h, t, at(0.4)),
+            bg_tertiary: c(h, t, at(0.62)),
+            bg_textarea: c(h, t, at(0.3)),
+            bg_header: c(h, t, at(0.85)),
+            rail_item: c(h, t, at(0.38)),
+            bg_rail: c(h, t, side),
+            bg_user: c(h, t, at(0.26)),
+            hover: over(side, 0.05),
+            selected: over(side, 0.10),
+            hover_chat: over(chat, 0.04),
+            border: c(h, t, chat + (80.0 - chat) * 0.15),
+            divider: over(side, 0.045),
+            card: c(h, t, side),
+            code_bg: c(h, t, at(0.28)),
             brand: c(bh, bs, bl),
             brand_light: c(bh, 100.0, 84.0),
             text_primary: c(h, t, 96.0),
             text_secondary: c(h, t, 90.36),
             text_chat: c(h, t, 93.67),
+            text_soft: c(h, t, 81.42),
             text_muted: c(h, t, 70.4),
             text_faint: c(h, t, 62.88),
             link: c(198.0, 92.0, 70.0),
-            danger: c(0.0, 84.0, 60.0),
+            danger: c(359.0, 70.0, 54.0),
             success: c(152.0, 72.0, 40.0),
             warning: c(45.0, 93.0, 50.0),
             idle: c(45.0, 93.0, 50.0),
@@ -265,34 +270,36 @@ impl Palette {
         let h = sp.hue;
         let t = sp.tint;
         let c = |h, s, l| hsla(h, s, l, 1.0, sat);
-        let ca = |h, s, l, a| hsla(h, s, l, a, sat);
         let (bh, bs, bl) = sp.brand;
         Palette {
             light: true,
-            bg_primary: c(h, t, 99.6),
-            bg_secondary: c(h, t, 95.4),
-            bg_secondary_alt: c(h, t, 96.6),
-            bg_tertiary: c(h, t, 90.5),
-            bg_textarea: c(h, t, 93.8),
-            bg_header: c(h, t, 86.18),
-            rail_item: c(h, t, 99.6),
-            bg_rail: c(h, t, 89.5),
-            bg_user: c(h, t, 92.6),
-            hover: c(h, t, 91.6),
-            selected: c(h, t, 88.0),
-            hover_chat: c(h, t, 97.4),
-            border: ca(h, t, 40.0, 0.15),
-            code_bg: c(h, t, 97.8),
+            bg_primary: c(h, t, 94.61),
+            bg_secondary: c(h, t, 92.84),
+            bg_secondary_alt: c(h, t, 98.5),
+            bg_tertiary: c(h, t, 87.0),
+            bg_textarea: c(h, t, 97.4),
+            bg_header: c(h, t, 83.0),
+            rail_item: c(h, t, 98.0),
+            bg_rail: c(h, t, 92.84),
+            bg_user: c(h, t, 95.4),
+            hover: c(h, t, 88.7),
+            selected: c(h, t, 84.6),
+            hover_chat: c(h, t, 91.4),
+            border: c(h, t, 83.5),
+            divider: c(h, t, 88.6),
+            card: c(h, t, 97.2),
+            code_bg: c(h, t, 90.6),
             brand: c(bh, bs, bl),
             brand_light: c(bh, bs, 42.0),
             text_primary: c(h, t, 15.0),
             text_secondary: c(h, t, 33.78),
             text_chat: c(h, t, 20.99),
+            text_soft: c(h, t, 42.2),
             text_muted: c(h, t, 47.76),
             text_faint: c(h, t, 53.12),
-            link: c(198.0, 92.0, 45.0),
+            link: c(198.0, 92.0, 40.0),
             danger: c(359.0, 70.0, 50.0),
-            success: c(152.0, 70.0, 40.0),
+            success: c(152.0, 70.0, 36.0),
             warning: c(45.0, 90.0, 45.0),
             idle: c(45.0, 90.0, 45.0),
             dnd: c(359.0, 70.0, 50.0),
@@ -380,6 +387,19 @@ impl Palette {
             s.spacing.scroll.floating_allocated_width = 0.0;
             s.spacing.menu_margin = egui::Margin::same(6.0);
             s.spacing.interact_size.y = 24.0;
+            use egui::{FontFamily, FontId, TextStyle};
+            for (style, size) in [
+                (TextStyle::Body, 15.0),
+                (TextStyle::Button, 14.0),
+                (TextStyle::Small, 12.0),
+            ] {
+                s.text_styles
+                    .insert(style, FontId::new(size, FontFamily::Proportional));
+            }
+            s.text_styles
+                .insert(TextStyle::Heading, crate::fonts::bold(18.0));
+            s.text_styles
+                .insert(TextStyle::Monospace, FontId::monospace(13.5));
         });
     }
 }
@@ -418,7 +438,8 @@ pub fn secondary_button(
     text: &str,
     enabled: bool,
 ) -> egui::Response {
-    solid_button(ui, text, p.bg_tertiary, p.text_primary, enabled)
+    let fill = lerp(p.bg_secondary_alt, p.text_primary, 0.12);
+    solid_button(ui, text, fill, p.text_primary, enabled)
 }
 
 /// A filled button that brightens on hover and dips when pressed.
@@ -429,9 +450,9 @@ pub fn solid_button(
     fg: Color32,
     enabled: bool,
 ) -> egui::Response {
-    let font = crate::fonts::bold(14.0);
+    let font = crate::fonts::bold(13.5);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = egui::vec2((galley.size().x + 32.0).max(96.0), 36.0);
+    let size = egui::vec2((galley.size().x + 26.0).max(72.0), 36.0);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -456,7 +477,7 @@ pub fn solid_button(
         0.12 * press,
     );
     let r = rect.shrink(1.5 * press);
-    ui.painter().rect_filled(r, Rounding::same(6.0), col);
+    ui.painter().rect_filled(r, Rounding::same(8.0), col);
     let fg = if enabled { fg } else { fg.gamma_multiply(0.6) };
     ui.painter()
         .galley(r.center() - galley.size() / 2.0, galley, fg);

@@ -103,41 +103,35 @@ const SCRIPTS: &[Script] = &[
     },
 ];
 
-/// A friendlier regular UI face than egui's thin default, where the system has one.
-const UI_REGULAR: &[&str] = &[
-    "C:\\Windows\\Fonts\\segoeui.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/open-sans/OpenSans-Regular.ttf",
-];
+// The official app's typeface (IBM Plex, subset) and icon set (Phosphor), so
+// Fluxst looks the same on every system. See assets/fonts/README.md.
+const SANS: &[u8] = include_bytes!("../assets/fonts/FluxstSans-Regular.ttf");
+const SANS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/FluxstSans-Medium.ttf");
+const SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/FluxstSans-SemiBold.ttf");
+const MONO: &[u8] = include_bytes!("../assets/fonts/FluxstMono-Regular.ttf");
+const ICONS_FILL: &[u8] = include_bytes!("../assets/fonts/Phosphor-Fill.ttf");
+const ICONS_BOLD: &[u8] = include_bytes!("../assets/fonts/Phosphor-Bold.ttf");
 
-/// Bold face for names, headings and **bold** text.
-const UI_BOLD: &[&str] = &[
-    "C:\\Windows\\Fonts\\segoeuib.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-];
+pub fn icons_fill() -> FontFamily {
+    FontFamily::Name("icons-fill".into())
+}
 
-/// The bold font family (falls back to the regular one if no bold font was found).
+pub fn icons_bold() -> FontFamily {
+    FontFamily::Name("icons-bold".into())
+}
+
+/// Medium weight: names, channels, menus and labels.
+pub fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+/// The semibold font family, for headings and **bold** text.
 pub fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
 pub fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, bold_family())
-}
-
-fn first_file(list: &[&str]) -> Option<Vec<u8>> {
-    list.iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .and_then(|p| std::fs::read(p).ok())
 }
 
 /// Only the chosen file paths are kept here; the font bytes live in egui alone,
@@ -202,19 +196,27 @@ impl Fonts {
         }
         self.dirty = false;
         let mut defs = FontDefinitions::default();
-        if let Some(bytes) = first_file(UI_REGULAR) {
+        for (name, bytes) in [
+            ("fluxst-sans", SANS),
+            ("fluxst-medium", SANS_MEDIUM),
+            ("fluxst-semibold", SANS_SEMIBOLD),
+            ("fluxst-mono", MONO),
+            ("icons-fill", ICONS_FILL),
+            ("icons-bold", ICONS_BOLD),
+        ] {
             defs.font_data
-                .insert("fluxst-ui".into(), FontData::from_owned(bytes));
-            if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
-                list.insert(0, "fluxst-ui".into());
-            }
+                .insert(name.into(), FontData::from_static(bytes));
         }
-        let mut bold_list = Vec::new();
-        if let Some(bytes) = first_file(UI_BOLD) {
-            defs.font_data
-                .insert("fluxst-bold".into(), FontData::from_owned(bytes));
-            bold_list.push("fluxst-bold".to_string());
+        if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "fluxst-sans".into());
         }
+        if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
+            list.insert(0, "fluxst-mono".into());
+        }
+        defs.families
+            .insert(icons_fill(), vec!["icons-fill".into()]);
+        defs.families
+            .insert(icons_bold(), vec!["icons-bold".into()]);
         for (script, path) in &self.loaded {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
@@ -233,8 +235,14 @@ impl Fonts {
             .get(&FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        bold_list.extend(regular);
-        defs.families.insert(bold_family(), bold_list);
+        for (family, name) in [
+            (bold_family(), "fluxst-semibold"),
+            (FontFamily::Name("medium".into()), "fluxst-medium"),
+        ] {
+            let mut list = vec![name.to_string()];
+            list.extend(regular.iter().cloned());
+            defs.families.insert(family, list);
+        }
         ctx.set_fonts(defs);
     }
 }
