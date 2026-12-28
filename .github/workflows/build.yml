@@ -342,8 +342,10 @@ jobs:
   # (tag v<version from Cargo.toml>; re-pushing the same version refreshes its files).
   release:
     needs: [build, android, ios]
-    # desktop builds must pass; a failed phone build doesn't hold back the release
-    if: always() && needs.build.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Windows and Linux must have built (checked below). A missing Mac or iPhone
+    # build doesn't hold back the rest: GitHub sometimes has no free Macs, and
+    # "Re-run failed jobs" adds those files to the same release later.
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -353,7 +355,15 @@ jobs:
         with:
           path: out
           merge-multiple: true
-      - run: ls -la out
+      - name: Check what was built
+        run: |
+          ls -la out
+          ls out/Fluxst-Setup-*.exe out/*.deb
+          if ls out/*.dmg out/*.ipa >/dev/null 2>&1; then
+            echo "NOTE=" >> "$GITHUB_ENV"
+          else
+            echo "NOTE=**The Mac and iPhone files for this version aren't here yet**, they'll be added when that build finishes." >> "$GITHUB_ENV"
+          fi
       - name: Move the tag to this build
         run: |
           git tag -f "v${VERSION}"
@@ -371,5 +381,7 @@ jobs:
             - **macOS (Apple Silicon):** `Fluxst-${{ env.VERSION }}-macos-arm64.dmg`, drag Fluxst to Applications. It isn't notarized, so the first time right-click the app and choose **Open**.
             - **Android:** `Fluxst-${{ env.VERSION }}-android-arm64.apk`, open it on your phone and allow installing from your browser/files app when asked.
             - **iPhone / iPad:** `Fluxst-${{ env.VERSION }}-ios.ipa`, install it with AltStore, SideStore or Sideloadly (it's unsigned; they sign it with your Apple ID).
+
+            ${{ env.NOTE }}
 
             Built from ${{ github.sha }}.
