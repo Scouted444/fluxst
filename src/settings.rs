@@ -1321,7 +1321,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
                 for &choice in row {
-                    let preview = Palette::new(choice, self.cfg.prefs.saturation, None);
+                    let preview = Palette::new(choice, self.cfg.prefs.saturation, None)
+                        .with_depth(self.cfg.prefs.depth);
                     let selected = self.cfg.prefs.theme == choice;
                     ui.vertical(|ui| {
                         let (rect, resp) =
@@ -1395,6 +1396,101 @@ impl App {
             });
             ui.add_space(6.0);
         }
+
+        divider(ui, &p);
+        field_label(ui, &p, "Depth");
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(10.0);
+            for (level, name, note) in [
+                (0u8, "Flat", "Like Fluxer"),
+                (1, "Layered", "Soft shadows"),
+                (2, "Deep", "Stronger shadows"),
+            ] {
+                let look = Palette::new(self.cfg.prefs.theme, self.cfg.prefs.saturation, None)
+                    .with_depth(level);
+                let on = self.cfg.prefs.depth == level;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 104.0), Sense::click());
+                let h = crate::anim::hover(ui, resp.id, resp.hovered());
+                let pic = egui::Rect::from_min_size(r.min, Vec2::new(164.0, 64.0));
+                let pt = ui.painter().with_clip_rect(pic.intersect(ui.clip_rect()));
+                pt.rect_filled(pic, 8.0, look.rail_fill());
+                let side = egui::Rect::from_min_max(
+                    pic.min + Vec2::new(26.0, 0.0),
+                    pic.min + Vec2::new(70.0, 64.0),
+                );
+                if level > 0 {
+                    pt.add(look.lift(2.0).as_shape(side, 0.0));
+                }
+                pt.rect_filled(side, 0.0, look.bg_secondary);
+                let chat = egui::Rect::from_min_max(side.right_top(), pic.max);
+                if level > 0 {
+                    pt.add(look.lift(2.0).as_shape(chat, 0.0));
+                }
+                let round = Rounding {
+                    ne: 8.0,
+                    se: 8.0,
+                    ..Default::default()
+                };
+                pt.rect_filled(chat, round, look.bg_primary);
+                for i in 0..3 {
+                    let y = pic.top() + 14.0 + 17.0 * i as f32;
+                    let dot = egui::Rect::from_center_size(
+                        egui::pos2(pic.left() + 13.0, y),
+                        Vec2::splat(12.0),
+                    );
+                    if level > 0 {
+                        pt.add(look.lift(0.6).as_shape(dot, 6.0));
+                    }
+                    pt.rect_filled(dot, 6.0, if i == 0 { look.brand } else { look.rail_item });
+                }
+                let bx = egui::Rect::from_min_max(
+                    egui::pos2(chat.left() + 8.0, pic.bottom() - 20.0),
+                    pic.max - Vec2::splat(7.0),
+                );
+                if level > 0 {
+                    pt.add(look.lift(1.6).as_shape(bx, 4.0));
+                }
+                pt.rect_filled(bx, 4.0, look.bg_textarea);
+                look.sheen(&pt, bx, 4.0, look.bg_textarea);
+                let edge = if on {
+                    Stroke::new(2.5, p.brand)
+                } else {
+                    Stroke::new(1.0, crate::theme::lerp(p.border, p.text_muted, h))
+                };
+                ui.painter().rect_stroke(pic, 8.0, edge);
+                ui.painter().text(
+                    egui::pos2(r.left() + 2.0, pic.bottom() + 13.0),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    crate::fonts::medium(14.0),
+                    if on { p.text_primary } else { p.text_chat },
+                );
+                ui.painter().text(
+                    egui::pos2(r.left() + 2.0, pic.bottom() + 30.0),
+                    egui::Align2::LEFT_CENTER,
+                    note,
+                    egui::FontId::proportional(12.0),
+                    p.text_muted,
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !on
+                {
+                    self.cfg.prefs.depth = level;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        changed |= toggle_row(
+            ui,
+            &p,
+            &mut self.cfg.prefs.role_colors,
+            "Role colours on names",
+            "Names use the colour of their server role. Off keeps every name plain.",
+        );
 
         divider(ui, &p);
         field_label(ui, &p, "Accent colour");

@@ -17,7 +17,7 @@ pub(crate) struct Demo {
 }
 
 const ME: &str = "100";
-const SCENES: [&str; 22] = [
+const SCENES: [&str; 31] = [
     "chat-dark",
     "profile-card",
     "voice-channel",
@@ -33,10 +33,19 @@ const SCENES: [&str; 22] = [
     "server-members",
     "group-chat",
     "group-settings",
+    "friends",
+    "friends-pending",
+    "add-friend",
+    "pins",
+    "inbox",
+    "notifications",
+    "jump",
+    "chat-flat",
     "m-channels",
     "m-chat",
     "m-members",
     "m-dms",
+    "m-friends",
     "m-settings",
     "m-settings-page",
     "login",
@@ -283,11 +292,61 @@ impl App {
                 },
             );
         }
-        self.unread.insert("303".into());
-        self.unread.insert("202".into());
+        self.demo_social();
         self.screen = Screen::Main;
         self.busy = None;
         self.composer = "sounds good 😂🔥 see you at 8".into();
+    }
+
+    /// Friends, roles, member list, unread and muted channels.
+    fn demo_social(&mut self) {
+        let member = |id: &str, name: &str, disp: &str, roles: serde_json::Value, st: &str| {
+            json!({"user": user(id, name, disp), "roles": roles, "nick": null,
+                "presence": {"status": st}})
+        };
+        let mods = json!({"id": "501", "name": "Moderators", "color": 0x3498db, "position": 3,
+            "permissions": "8", "hoist": true});
+        let art = json!({"id": "502", "name": "Artists", "color": 0xe91e63, "position": 2,
+            "permissions": "0", "hoist": true});
+        let game = json!({"id": "503", "name": "Gamers", "color": 0x2ecc71, "position": 1,
+            "permissions": "0", "hoist": false});
+        let all = json!({"id": "200", "name": "@everyone", "color": 0, "position": 0,
+            "permissions": "0"});
+        let me = member(ME, "scout", "Scout", json!(["501"]), "online");
+        let mira = member("101", "mira", "Mira", json!(["502", "503"]), "online");
+        let jax = member("102", "jaxon", "Jaxon", json!(["501", "503"]), "idle");
+        let pix = member("103", "pixel", "Pixel", json!(["503"]), "dnd");
+        let nova = member("104", "nova", "Nova", json!([]), "online");
+        let theo = member("105", "theo", "Theo", json!(["502"]), "offline");
+        let rel = |id: &str, kind: i64| json!({"id": id, "type": kind});
+        self.injected.push_back(Ev::Raw(
+            "READY".into(),
+            json!({
+                "guilds": [{"id": "200", "roles": [mods, art, game, all], "members": []}],
+                "relationships": [rel("101", 1), rel("102", 1), rel("103", 1), rel("104", 1),
+                    {"id": "106", "type": 3, "user": user("106", "juniper", "Juniper")},
+                    {"id": "107", "type": 4, "user": user("107", "otto", "Otto")},
+                    {"id": "108", "type": 1, "user": user("108", "wren", "Wren")}],
+                "user_guild_settings": [{"guild_id": "200", "muted": false,
+                    "channel_overrides": {"304": {"muted": true, "message_notifications": 3}}}],
+            }),
+        ));
+        self.injected.push_back(Ev::Raw(
+            "GUILD_MEMBER_LIST_UPDATE".into(),
+            json!({
+                "guild_id": "200", "channel_id": "301", "member_count": 2814,
+                "groups": [{"id": "501", "count": 2}, {"id": "502", "count": 1},
+                    {"id": "online", "count": 2}, {"id": "offline", "count": 9}],
+                "ops": [{"op": "SYNC", "range": [0, 9], "items": [
+                    {"group": {}}, {"member": me}, {"member": jax},
+                    {"group": {}}, {"member": mira},
+                    {"group": {}}, {"member": nova}, {"member": pix},
+                    {"group": {}}, {"member": theo}]}],
+            }),
+        ));
+        self.unread.insert("303".into());
+        self.mentions.insert("303".into(), 2);
+        self.unread.insert("330".into());
     }
 
     /// Runs every frame in demo mode: keeps things lively and takes screenshots.
@@ -361,6 +420,9 @@ impl App {
         self.settings_open = false;
         self.server_settings = None;
         self.group_edit = None;
+        self.so.pins = None;
+        self.so.inbox = None;
+        self.so.notif = None;
         self.st.m_open = false;
         self.switcher = None;
         self.screen = Screen::Main;
@@ -433,7 +495,48 @@ impl App {
                     parse_user(&user("105", "theo", "Theo")),
                 ]);
             }
+            "friends" => self.open_friends(Some(social::FTab::Online)),
+            "friends-pending" => self.open_friends(Some(social::FTab::Pending)),
+            "add-friend" => {
+                self.open_friends(Some(social::FTab::Add));
+                self.so.add = "juniper#0042".into();
+            }
+            "pins" => {
+                self.selected_guild = Some("200".into());
+                self.open_channel("301".into());
+                self.so.pins = Some(social::Pins {
+                    channel: "301".into(),
+                    items: Some(self.demo_some(&["505", "501"])),
+                    error: None,
+                });
+            }
+            "inbox" => {
+                self.so.inbox = Some(social::Inbox {
+                    mentions: Some(self.demo_some(&["507", "508"])),
+                    saved: Some(Vec::new()),
+                    ..Default::default()
+                });
+            }
+            "notifications" => {
+                self.so.notif = Some(social::NotifTarget {
+                    guild: Some("200".into()),
+                    channel: None,
+                });
+            }
+            "jump" => {
+                self.composer = "it's in #sho".into();
+                self.egui_ctx
+                    .memory_mut(|m| m.request_focus(egui::Id::new("fluxst_message_input")));
+                self.jump_to("301", "501");
+            }
+            "chat-flat" => {
+                self.composer.clear();
+                self.cfg.prefs.depth = 0;
+                self.jump_bottom = true;
+            }
+            "m-friends" => self.open_friends(Some(social::FTab::All)),
             "m-channels" => {
+                self.cfg.prefs.depth = 1;
                 self.cfg.prefs.theme = ThemeChoice::Dark;
                 self.composer.clear();
                 self.selected_guild = Some("200".into());
@@ -462,5 +565,14 @@ impl App {
             "login" => self.screen = Screen::Login,
             _ => {}
         }
+    }
+
+    fn demo_some(&self, ids: &[&str]) -> Vec<Message> {
+        let Some(e) = self.messages.get("301") else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| e.list.iter().find(|m| m.id == *id).cloned())
+            .collect()
     }
 }

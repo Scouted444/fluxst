@@ -250,9 +250,10 @@ const PERMS: &[(u32, &str, &str, &str)] = &[
     (
         13,
         "Manage Messages",
-        "Delete or pin other people's messages.",
+        "Delete other people's messages.",
         "Text",
     ),
+    (51, "Pin Messages", "Pin and unpin messages.", "Text"),
     (
         16,
         "Read Message History",
@@ -334,6 +335,10 @@ impl App {
                     self.selected_channel = None;
                 }
             }
+            return;
+        }
+        if let Some(t) = tag.strip_prefix("so:") {
+            self.on_social_api(t, result);
             return;
         }
         if let Some(t) = tag.strip_prefix("grp:") {

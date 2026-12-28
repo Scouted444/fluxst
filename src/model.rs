@@ -222,6 +222,7 @@ fn parse_media(v: Option<&Value>) -> Option<MediaRef> {
 
 #[derive(Clone, Debug)]
 pub struct ReplyPreview {
+    pub id: Option<String>,
     pub author: String,
     pub snippet: String,
 }
@@ -317,6 +318,10 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub nonce: Option<String>,
     pub has_content: bool,
+    /// None when the server didn't say
+    pub pinned: Option<bool>,
+    /// the author's role ids, when the message carries them
+    pub roles: Option<Vec<String>>,
     // local-only state
     pub pending: bool,
     pub failed: bool,
@@ -492,6 +497,7 @@ pub fn parse_message(v: &Value) -> Option<Message> {
         .get("referenced_message")
         .filter(|r| r.is_object())
         .map(|r| ReplyPreview {
+            id: s(r, "id"),
             author: r
                 .get("author")
                 .map(parse_user)
@@ -521,6 +527,16 @@ pub fn parse_message(v: &Value) -> Option<Message> {
     let content = s(v, "content");
     Some(Message {
         flags: v.get("flags").and_then(Value::as_u64).unwrap_or(0),
+        pinned: v.get("pinned").and_then(Value::as_bool),
+        roles: v
+            .get("member")
+            .and_then(|m| m.get("roles"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_str().map(str::to_string))
+                    .collect()
+            }),
         reactions,
         id,
         channel_id,

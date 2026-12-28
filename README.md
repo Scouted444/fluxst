@@ -36,7 +36,14 @@ yourself.
 - Markdown: **bold**, *italic*, __underline__, ~~strike~~, `code`, ||spoilers||,
   headings, quotes and lists
 - Desktop notifications for DMs and mentions, red mention badges, unread count in the title
-- Member list with online/offline groups and status dots
+- Full server member list, grouped by role, with status dots, role colours and crowns
+- Friends page: online, all, pending and blocked, add by tag, accept, remove and block
+- Pinned messages, saved messages and an inbox for mentions, with jump-to-message
+- Unread and read state shared with your other devices; mark any message unread
+- Mute servers, channels and DMs for a while or for good; per-server and per-channel
+  notification settings
+- Type `#` to link a channel; fold categories you don't need
+- Depth setting: flat like the official app, layered, or deep
 - Ctrl+K quick switcher, Ctrl+F channel search, Alt+Up/Down to change channel,
   Up to edit your last message
 - Date dividers, coloured names and a hover toolbar on every message

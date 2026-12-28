@@ -97,6 +97,8 @@ pub enum Cmd {
         self_deaf: bool,
         self_video: bool,
     },
+    /// send a command over the gateway connection
+    Gateway(Value),
     /// any REST call; the answer comes back as Ev::ApiDone with the same tag
     Api {
         tag: String,
@@ -311,6 +313,9 @@ pub enum Ev {
     },
     Rpc(crate::rpc::RpcEvent),
     EmojiNames(crate::images::EmojiNames),
+    /// A gateway event handled in social.rs (friends, unread state, roles,
+    /// member lists, notification settings), passed on as it came.
+    Raw(String, Value),
     ApiDone {
         tag: String,
         result: Result<Value, String>,
@@ -1023,6 +1028,7 @@ async fn api_task(api: Api, cmd: Cmd, out: Out) {
                 Err(e) => out.send(Ev::Toast(format!("Couldn't edit: {}", e.message))),
             }
         }
+        Cmd::Gateway(v) => gateway_send(v),
         Cmd::Api {
             tag,
             method,
@@ -1957,6 +1963,18 @@ struct GwState {
 static GATEWAY_OUT: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
     std::sync::Mutex::new(None);
 
+/// Just the roles, and who has which, out of a full guild object.
+fn guild_roles(g: &Value) -> Value {
+    let members: Vec<Value> = g
+        .get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| json!({ "user": m.get("user"), "nick": m.get("nick"), "roles": m.get("roles") }))
+        .collect();
+    json!({ "id": g.get("id"), "roles": g.get("roles"), "members": members })
+}
+
 fn gateway_send(v: Value) {
     if let Ok(g) = GATEWAY_OUT.lock() {
         if let Some(tx) = g.as_ref() {
@@ -2226,6 +2244,50 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
             for vs in ready_voice {
                 out.send(Ev::VoiceState(vs));
             }
+            let mut extra = Map::new();
+            for k in ["relationships", "read_states", "user_guild_settings"] {
+                extra.insert(k.into(), d.get(k).cloned().unwrap_or(Value::Null));
+            }
+            let roles: Vec<Value> = d
+                .get("guilds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(guild_roles)
+                .collect();
+            extra.insert("guilds".into(), Value::Array(roles));
+            out.send(Ev::Raw("READY".into(), Value::Object(extra)));
+        }
+        "RELATIONSHIP_ADD"
+        | "RELATIONSHIP_UPDATE"
+        | "RELATIONSHIP_REMOVE"
+        | "GUILD_MEMBER_LIST_UPDATE"
+        | "GUILD_MEMBERS_CHUNK"
+        | "GUILD_MEMBER_ADD"
+        | "GUILD_MEMBER_UPDATE"
+        | "GUILD_ROLE_CREATE"
+        | "GUILD_ROLE_UPDATE"
+        | "GUILD_ROLE_UPDATE_BULK"
+        | "GUILD_ROLE_DELETE"
+        | "MESSAGE_ACK"
+        | "SAVED_MESSAGE_CREATE"
+        | "SAVED_MESSAGE_DELETE"
+        | "RECENT_MENTION_DELETE"
+        | "USER_GUILD_SETTINGS_UPDATE"
+        | "CHANNEL_PINS_UPDATE" => out.send(Ev::Raw(name.to_string(), d.clone())),
+        "PASSIVE_UPDATES" => {
+            let gid = s(d, "guild_id");
+            for v in d
+                .get("voice_states")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(vs) = parse_voice_state(v, gid.as_deref()) {
+                    out.send(Ev::VoiceState(vs));
+                }
+            }
+            out.send(Ev::Raw(name.to_string(), d.clone()));
         }
         "PRESENCE_UPDATE" => {
             if let Some((user_id, status, custom)) = parse_presence(d) {
@@ -2314,6 +2376,7 @@ fn dispatch(name: &str, d: &Value, out: &Out) {
             if let Some((guild, users)) = parse_guild(d) {
                 out.send(Ev::GuildUpsert { guild, users });
             }
+            out.send(Ev::Raw("GUILD_ROLES".into(), guild_roles(d)));
             for p in d
                 .get("presences")
                 .and_then(Value::as_array)

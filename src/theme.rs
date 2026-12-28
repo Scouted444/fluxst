@@ -71,6 +71,8 @@ struct LightSpec {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    /// how layered the app looks: 0 flat, 1 layered, 2 deep
+    pub depth: f32,
     pub bg_primary: Color32,   // chat area
     pub bg_secondary: Color32, // sidebars
     pub bg_secondary_alt: Color32,
@@ -232,6 +234,7 @@ impl Palette {
         let over = |l: f32, a: f32| c(h, t, l + (100.0 - l) * a);
         Palette {
             light: false,
+            depth: 0.0,
             bg_primary: c(h, t, chat),
             bg_secondary: c(h, t, side),
             bg_secondary_alt: c(h, t, at(0.4)),
@@ -273,6 +276,7 @@ impl Palette {
         let (bh, bs, bl) = sp.brand;
         Palette {
             light: true,
+            depth: 0.0,
             bg_primary: c(h, t, 94.61),
             bg_secondary: c(h, t, 92.84),
             bg_secondary_alt: c(h, t, 98.5),
@@ -330,15 +334,19 @@ impl Palette {
         // soft drop shadows on menus, tooltips and pop-ups
         v.popup_shadow = egui::epaint::Shadow {
             offset: egui::vec2(0.0, 6.0),
-            blur: 22.0,
+            blur: 22.0 + 5.0 * self.depth,
             spread: 0.0,
-            color: Color32::from_black_alpha(if self.light { 40 } else { 110 }),
+            color: Color32::from_black_alpha(
+                if self.light { 40 } else { 110 } + (14.0 * self.depth) as u8,
+            ),
         };
         v.window_shadow = egui::epaint::Shadow {
             offset: egui::vec2(0.0, 10.0),
-            blur: 36.0,
+            blur: 36.0 + 6.0 * self.depth,
             spread: 0.0,
-            color: Color32::from_black_alpha(if self.light { 50 } else { 130 }),
+            color: Color32::from_black_alpha(
+                if self.light { 50 } else { 130 } + (14.0 * self.depth) as u8,
+            ),
         };
         v.window_highlight_topmost = false;
         v.extreme_bg_color = self.bg_textarea;
@@ -442,6 +450,112 @@ pub fn secondary_button(
     solid_button(ui, text, fill, p.text_primary, enabled)
 }
 
+impl Palette {
+    /// Pull the surfaces apart: things at the back get darker, things you
+    /// work with come forward.
+    pub fn with_depth(mut self, level: u8) -> Self {
+        let k = level.min(2) as f32;
+        self.depth = k;
+        if k == 0.0 {
+            return self;
+        }
+        let (dark, white) = (Color32::BLACK, Color32::WHITE);
+        if self.light {
+            self.bg_rail = lerp(self.bg_secondary, dark, 0.035 * k);
+            self.bg_secondary = lerp(self.bg_secondary, dark, 0.012 * k);
+            self.bg_primary = lerp(self.bg_primary, white, 0.35 * k);
+            self.bg_textarea = lerp(self.bg_textarea, white, 0.5 * k);
+            self.bg_user = lerp(self.bg_user, white, 0.4 * k);
+            self.card = lerp(self.card, white, 0.5 * k);
+        } else {
+            self.bg_rail = lerp(self.bg_secondary, dark, 0.24 * k);
+            self.bg_secondary = lerp(self.bg_secondary, dark, 0.07 * k);
+            self.bg_primary = lerp(self.bg_primary, white, 0.008 * k);
+            self.hover_chat = lerp(self.hover_chat, white, 0.006 * k);
+            self.bg_textarea = lerp(self.bg_textarea, white, 0.018 * k);
+            self.bg_user = lerp(self.bg_user, white, 0.012 * k);
+            self.rail_item = lerp(self.rail_item, white, 0.01 * k);
+        }
+        self
+    }
+
+    /// The server list sits behind the channel list when there's depth.
+    pub fn rail_fill(&self) -> Color32 {
+        if self.depth > 0.0 {
+            self.bg_rail
+        } else {
+            self.bg_secondary
+        }
+    }
+
+    /// Member list and other panels right of the chat.
+    pub fn side_fill(&self) -> Color32 {
+        if self.depth > 0.0 {
+            lerp(self.bg_primary, self.bg_secondary, 0.75)
+        } else {
+            self.bg_primary
+        }
+    }
+
+    /// The shadow under something raised by `level` (1 = card, 2 = bar, 3 = pop-up).
+    pub fn lift(&self, level: f32) -> egui::epaint::Shadow {
+        let k = self.depth;
+        let base = if self.light { 26.0 } else { 74.0 };
+        egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 1.0 + 1.6 * level),
+            blur: 3.0 + 5.0 * level,
+            spread: 0.0,
+            color: Color32::from_black_alpha((base * k.min(1.6) * 0.75) as u8),
+        }
+    }
+
+    /// A thin line of light along the top edge of a raised surface.
+    pub fn sheen(&self, painter: &egui::Painter, rect: egui::Rect, rounding: f32, fill: Color32) {
+        if self.depth == 0.0 {
+            return;
+        }
+        let strength = if self.light {
+            0.9
+        } else {
+            0.055 * self.depth + 0.02
+        };
+        let y = rect.top() + 0.5;
+        let (l, r) = (rect.left() + rounding * 0.8, rect.right() - rounding * 0.8);
+        if r <= l {
+            return;
+        }
+        let bright = lerp(fill, Color32::WHITE, strength);
+        let inset = ((r - l) * 0.12).min(24.0);
+        let mut m = egui::Mesh::default();
+        for (x, c) in [
+            (l, fill),
+            (l + inset, bright),
+            (r - inset, bright),
+            (r, fill),
+        ] {
+            m.colored_vertex(egui::pos2(x, y), c);
+            m.colored_vertex(egui::pos2(x, y + 1.0), c);
+        }
+        for i in 0..3u32 {
+            m.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
+            m.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+        }
+        painter.add(egui::Shape::mesh(m));
+    }
+}
+
+/// Fill `rect` with a gradient from `a` to `b`, downwards or rightwards.
+pub fn gradient(painter: &egui::Painter, rect: egui::Rect, a: Color32, b: Color32, down: bool) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), a);
+    m.colored_vertex(rect.right_top(), if down { a } else { b });
+    m.colored_vertex(rect.left_bottom(), if down { b } else { a });
+    m.colored_vertex(rect.right_bottom(), b);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(m));
+}
+
 /// A filled button that brightens on hover and dips when pressed.
 pub fn solid_button(
     ui: &mut egui::Ui,
@@ -478,6 +592,21 @@ pub fn solid_button(
     );
     let r = rect.shrink(1.5 * press);
     ui.painter().rect_filled(r, Rounding::same(8.0), col);
+    // a lit top edge and a darker foot make it read as something to press
+    let depth = ui.data(|d| d.get_temp::<f32>(egui::Id::new("depth")).unwrap_or(0.0));
+    if enabled && depth > 0.0 {
+        let k = depth * (1.0 - press);
+        ui.painter().hline(
+            r.shrink(7.0).x_range(),
+            r.top() + 0.5,
+            egui::Stroke::new(1.0, lerp(col, Color32::WHITE, 0.16 * k)),
+        );
+        ui.painter().hline(
+            r.shrink(7.0).x_range(),
+            r.bottom() - 0.5,
+            egui::Stroke::new(1.0, lerp(col, Color32::BLACK, 0.22 * k)),
+        );
+    }
     let fg = if enabled { fg } else { fg.gamma_multiply(0.6) };
     ui.painter()
         .galley(r.center() - galley.size() / 2.0, galley, fg);

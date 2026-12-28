@@ -39,6 +39,12 @@ pub struct Prefs {
     pub notification_sound: bool,
     /// your private notes about people, by user id
     pub notes: std::collections::HashMap<String, String>,
+    /// 0 = flat like the official app, 1 = layered, 2 = deep
+    pub depth: u8,
+    /// colour names by their highest role
+    pub role_colors: bool,
+    /// ids of categories folded shut in the channel list
+    pub collapsed: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -101,6 +107,9 @@ impl Default for Prefs {
             notifications: true,
             notification_sound: true,
             notes: Default::default(),
+            depth: 1,
+            role_colors: true,
+            collapsed: Vec::new(),
         }
     }
 }

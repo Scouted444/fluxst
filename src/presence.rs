@@ -362,6 +362,7 @@ impl App {
         let mut close = false;
         let mut dm_text: Option<String> = None;
         let mut edit_profile = false;
+        let mut rel: Option<(&'static str, Option<serde_json::Value>)> = None;
         let mut note = self
             .cfg
             .prefs
@@ -584,6 +585,20 @@ impl App {
                                                     .color(p.text_secondary),
                                             );
                                         });
+                                        if let Some(g) = &self.selected_guild {
+                                            let roles = self.roles_of(g, &user_id);
+                                            if !roles.is_empty() {
+                                                ui.add_space(6.0);
+                                                section(ui, "ROLES");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::splat(5.0);
+                                                    for r in roles.iter().take(12) {
+                                                        role_chip(ui, &p, &r.name, r.color);
+                                                    }
+                                                });
+                                            }
+                                        }
                                         if !is_me {
                                             ui.add_space(6.0);
                                             section(ui, "NOTE");
@@ -606,6 +621,37 @@ impl App {
                                         edit_profile = true;
                                     }
                                 } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let kind = self.so.rel.get(&user_id).copied();
+                                        use crate::app::social as so;
+                                        let (label, method) = match kind {
+                                            Some(so::FRIEND) => ("Remove Friend", "DELETE"),
+                                            Some(so::INCOMING) => ("Accept Request", "PUT"),
+                                            Some(so::OUTGOING) => ("Cancel Request", "DELETE"),
+                                            Some(so::BLOCKED) => ("Unblock", "DELETE"),
+                                            _ => ("Add Friend", "POST"),
+                                        };
+                                        let hit = if matches!(method, "POST" | "PUT") {
+                                            primary_button(ui, &p, label, true).clicked()
+                                        } else {
+                                            crate::theme::secondary_button(ui, &p, label, true)
+                                                .clicked()
+                                        };
+                                        if hit {
+                                            rel = Some((method, None));
+                                        }
+                                        if kind != Some(so::BLOCKED)
+                                            && crate::theme::secondary_button(ui, &p, "Block", true)
+                                                .clicked()
+                                        {
+                                            rel = Some((
+                                                "PUT",
+                                                Some(serde_json::json!({ "type": 2 })),
+                                            ));
+                                        }
+                                    });
+                                    ui.add_space(8.0);
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut self.pr.card_msg)
                                             .id(egui::Id::new(("card_msg", &user_id)))
@@ -644,6 +690,9 @@ impl App {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
+        }
+        if let Some((method, body)) = rel {
+            self.friend_action(&user_id, method, body);
         }
         if edit_profile {
             self.open_settings();
@@ -774,4 +823,25 @@ impl App {
             .color(p.text_faint),
         );
     }
+}
+
+/// A role on someone's profile: its colour and name.
+fn role_chip(ui: &mut egui::Ui, p: &crate::theme::Palette, name: &str, color: u32) {
+    let g = ui.painter().layout_no_wrap(
+        crate::model::truncate(name, 26),
+        crate::fonts::medium(12.0),
+        p.text_secondary,
+    );
+    let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(r, 6.0, p.bg_tertiary);
+    let dot = if color == 0 {
+        p.text_muted
+    } else {
+        crate::app::social::role_color(color, p.light)
+    };
+    ui.painter()
+        .circle_filled(egui::pos2(r.left() + 11.0, r.center().y), 5.0, dot);
+    let y = r.center().y - g.size().y / 2.0;
+    ui.painter()
+        .galley(egui::pos2(r.left() + 20.0, y), g, p.text_secondary);
 }

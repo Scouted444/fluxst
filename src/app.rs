@@ -25,6 +25,12 @@ mod calls_ui;
 #[path = "server_settings.rs"]
 pub(crate) mod server_settings;
 
+#[path = "social.rs"]
+pub(crate) mod social;
+
+#[path = "social_ui.rs"]
+mod social_ui;
+
 #[path = "group_ui.rs"]
 pub(crate) mod group_ui;
 
@@ -51,6 +57,8 @@ pub(crate) struct ChannelMessages {
     loading: bool,
     reached_start: bool,
     error: Option<String>,
+    /// showing an older stretch, not the newest messages
+    detached: bool,
 }
 
 /// Count a reaction coming in from the gateway.
@@ -113,6 +121,12 @@ enum MsgAction {
     LoadOlder(String),
     Retry(String, String),
     ShowUser(String),
+    /// scroll to a message (channel, message)
+    Jump(String, String),
+    /// (channel, message, on)
+    Pin(String, String, bool),
+    Save(String, String, bool),
+    MarkUnread(String, String),
 }
 
 pub struct App {
@@ -215,7 +229,7 @@ pub struct App {
     deafened: bool,
     /// incoming calls you've declined or answered
     dismissed_ring: HashSet<String>,
-    friends_asked: bool,
+    pub(crate) so: social::Social,
 
     /// events made up locally (demo mode)
     injected: VecDeque<Ev>,
@@ -230,7 +244,8 @@ impl App {
         });
         let (cmd, ev) = net::spawn(cc.egui_ctx.clone());
         let cfg = Config::load();
-        let pal = Palette::new(cfg.prefs.theme, cfg.prefs.saturation, cfg.prefs.accent);
+        let pal = Palette::new(cfg.prefs.theme, cfg.prefs.saturation, cfg.prefs.accent)
+            .with_depth(cfg.prefs.depth);
         let instance = if cfg.instance.is_empty() {
             "fluxer.app".to_string()
         } else {
@@ -315,7 +330,7 @@ impl App {
             mic_muted: false,
             deafened: false,
             dismissed_ring: HashSet::new(),
-            friends_asked: false,
+            so: Default::default(),
         };
         app.apply_prefs(&cc.egui_ctx);
         app.fonts.apply(&cc.egui_ctx);
@@ -349,10 +364,16 @@ impl App {
         let theme_changed = self
             .applied
             .as_ref()
-            .map(|a| a.theme != p.theme || a.saturation != p.saturation || a.accent != p.accent)
+            .map(|a| {
+                a.theme != p.theme
+                    || a.saturation != p.saturation
+                    || a.accent != p.accent
+                    || a.depth != p.depth
+            })
             .unwrap_or(true);
         if theme_changed {
-            self.pal = Palette::new(p.theme, p.saturation, p.accent);
+            self.pal = Palette::new(p.theme, p.saturation, p.accent).with_depth(p.depth);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("depth"), self.pal.depth));
             self.pal.apply(ctx);
         }
         let scale = p.ui_scale.clamp(0.7, 2.0);
@@ -685,8 +706,10 @@ impl App {
                     for g in guilds {
                         self.upsert_guild(g);
                     }
+                    // anything could have changed while we were away
+                    self.messages.clear();
+                    self.lru.clear();
                     if let Some(ch) = self.selected_channel.clone() {
-                        self.messages.remove(&ch);
                         self.open_channel(ch);
                     }
                 }
@@ -745,9 +768,14 @@ impl App {
                         self.fonts.need(&m.content);
                         self.fonts.need(m.author_name());
                         self.remember_user(&m.author);
+                        self.note_author(m);
                     }
                     let max = self.cfg.prefs.max_messages.max(50);
                     let entry = self.messages.entry(channel_id).or_default();
+                    if entry.detached && !older {
+                        // you jumped to an older message while this was loading
+                        continue;
+                    }
                     entry.loading = false;
                     entry.error = None;
                     entry.reached_start = reached_start;
@@ -920,6 +948,7 @@ impl App {
                 Ev::Rpc(e) => self.handle_rpc(e),
                 Ev::EmojiNames(names) => self.images.set_names(names),
                 Ev::VoiceState(vs) => self.on_voice_state(vs),
+                Ev::Raw(name, v) => self.on_raw(&name, v),
                 Ev::ApiDone { tag, result } => self.on_api_done(tag, result),
                 Ev::VoiceServer {
                     channel_id,
@@ -1100,6 +1129,7 @@ impl App {
     fn add_message(&mut self, m: Message) {
         self.fresh.insert(m.id.clone(), Instant::now());
         self.remember_user(&m.author);
+        self.note_author(&m);
         self.fonts.need(&m.content);
         self.fonts.need(m.author_name());
         let channel_id = m.channel_id.clone();
@@ -1118,10 +1148,28 @@ impl App {
         }
         let is_dm = self.dms.iter().any(|c| c.id == channel_id);
         let me_id = self.me.as_ref().map(|u| u.id.clone()).unwrap_or_default();
-        let pinged = !mine && !m.pending && (is_dm || mentions_user(&m.content, &me_id));
-        if pinged && !looking && self.screen == Screen::Main && self.demo.is_none() {
-            *self.mentions.entry(channel_id.clone()).or_default() += 1;
-            if self.cfg.prefs.notifications && self.status != "dnd" {
+        let named = m.content.contains(&format!("<@{me_id}>"))
+            || m.content.contains(&format!("<@!{me_id}>"));
+        let pinged = !mine
+            && !m.pending
+            && (is_dm
+                || named
+                || (mentions_user(&m.content, &me_id) && !self.everyone_suppressed(&channel_id)));
+        let blocked = self.so.rel.get(&m.author.id) == Some(&social::BLOCKED);
+        if !mine
+            && !m.pending
+            && !blocked
+            && !looking
+            && self.screen == Screen::Main
+            && self.demo.is_none()
+        {
+            if pinged {
+                *self.mentions.entry(channel_id.clone()).or_default() += 1;
+            }
+            if self.cfg.prefs.notifications
+                && self.status != "dnd"
+                && self.wants_notification(&channel_id, pinged)
+            {
                 let where_ = self
                     .find_channel(&channel_id)
                     .map(|c| self.channel_title(c))
@@ -1147,6 +1195,9 @@ impl App {
         let Some(entry) = self.messages.get_mut(&channel_id) else {
             return;
         };
+        if entry.detached {
+            return;
+        }
         if let Some(existing) = entry.list.iter_mut().find(|x| x.id == m.id) {
             *existing = m;
             return;
@@ -1363,6 +1414,7 @@ impl App {
     /// Switch to a server (or Home with `None`) and open the channel you were
     /// last in there, or its first text channel.
     fn select_guild(&mut self, guild: Option<String>) {
+        self.so.friends_open = false;
         self.selected_guild = guild.clone();
         let key = guild.clone().unwrap_or_default();
         let remembered = self
@@ -1406,6 +1458,11 @@ impl App {
         } else {
             None
         };
+        if self.selected_channel.as_deref() != Some(id.as_str()) {
+            self.so.keep_unread = None;
+            self.so.pins = None;
+        }
+        self.so.friends_open = false;
         self.unread.remove(&id);
         self.mentions.remove(&id);
         self.search = None;
@@ -1448,6 +1505,8 @@ impl App {
         self.messages.clear();
         self.lru.clear();
         self.unread.clear();
+        self.mentions.clear();
+        self.so = Default::default();
         self.typing.clear();
         self.selected_guild = None;
         self.selected_channel = None;
@@ -1467,9 +1526,13 @@ impl App {
     fn send_message(&mut self) {
         let text = encode_mentions(self.composer.trim(), &self.users);
         let text = crate::extras::encode_emojis(&text, &self.all_custom_emojis());
+        let text = self.encode_channels(&text);
         let Some(channel_id) = self.selected_channel.clone() else {
             return;
         };
+        if self.messages.get(&channel_id).map_or(false, |e| e.detached) {
+            self.to_present(&channel_id);
+        }
         let files = std::mem::take(&mut self.ex.attachments);
         if text.is_empty() && files.is_empty() {
             self.composer.clear();
@@ -1869,16 +1932,11 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
-                    .fill(p.bg_primary)
+                    .fill(p.side_fill())
                     .inner_margin(Margin::symmetric(8.0, 4.0)),
             )
             .show(ctx, |ui| {
-                let edge = ui.max_rect().expand2(Vec2::new(8.0, 4.0));
-                ui.painter().vline(
-                    edge.left() + 0.5,
-                    edge.y_range(),
-                    Stroke::new(1.0, p.divider),
-                );
+                self.side_edge(ui);
                 let total = online.len() + offline.len();
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if heading == "Active now" {
@@ -1951,7 +2009,7 @@ impl App {
                                 let painter = ui.painter().clone();
                                 paint_avatar(ui, av, id, name, tex.as_ref());
                                 if !dim {
-                                    let under = crate::theme::lerp(p.bg_primary, p.hover_chat, h);
+                                    let under = crate::theme::lerp(p.side_fill(), p.hover_chat, h);
                                     status_dot(ui, &p, av, st, under);
                                 }
                                 let x = av.right() + 10.0;
@@ -2414,7 +2472,7 @@ impl App {
                     self.mview = MView::Chat;
                 }
             }
-            if self.selected_channel.is_none() {
+            if self.selected_channel.is_none() && !self.so.friends_open {
                 self.mview = MView::Nav;
             }
             if self.switcher.is_none() && self.lightbox.is_none() && self.group_edit.is_none() {
@@ -2488,6 +2546,7 @@ impl App {
         self.add_server_dialog(ctx);
         self.new_group_dialog(ctx);
         self.group_settings_ui(ctx);
+        self.notif_dialog(ctx);
         self.invite_dialog(ctx);
         self.new_channel_dialog(ctx);
         if self.cfg.prefs.show_status_bar && !crate::platform::MOBILE {
@@ -2562,6 +2621,10 @@ impl App {
         {
             let ids = self.home_people();
             self.member_list(ctx, ids, "Active now");
+        }
+        if self.selected_channel.is_none() && self.selected_guild.is_none() && self.me.is_some() {
+            self.friends_page(ctx);
+            return;
         }
         let Some(channel_id) = self.selected_channel.clone() else {
             egui::CentralPanel::default()
@@ -2723,6 +2786,13 @@ impl App {
                                 }
                             }
                         }
+                        // phones are tight on room: the inbox is on the Friends page there
+                        if !compact {
+                            self.inbox_button(ui);
+                        }
+                        if !channel.as_ref().map_or(false, |c| c.is_voice()) {
+                            self.pins_button(ui, &channel_id);
+                        }
                         let dm_like = channel
                             .as_ref()
                             .map(|c| c.guild_id.is_none())
@@ -2823,6 +2893,7 @@ impl App {
         let members_view = compact && self.mview == MView::Members;
         if (!compact && self.show_members && ctx.screen_rect().width() > 940.0) || members_view {
             match &channel {
+                Some(c) if self.has_full_list(&c.id) => self.full_member_list(ctx),
                 Some(c) if c.guild_id.is_some() => {
                     let ids = self.guild_people(c.guild_id.as_deref().unwrap_or_default());
                     self.member_list(ctx, ids, "Members");
@@ -2850,6 +2921,7 @@ impl App {
 
         self.composer_ui(ctx, &channel_id, &format!("{icon}{title}"));
 
+        let mut present = false;
         let mut action: Option<MsgAction> = None;
         let audio_view = {
             let mut av = AudioView {
@@ -2938,10 +3010,27 @@ impl App {
                         .as_ref()
                         .filter(|(c, _)| c == &channel_id)
                         .and_then(|(_, m)| m.parse().ok()),
+                    colors: &self.so.colors,
+                    saved: &self.so.saved,
+                    jump: self
+                        .so
+                        .jump
+                        .as_ref()
+                        .filter(|(c, _)| c == &channel_id)
+                        .map(|(_, m)| m.as_str()),
+                    flash: self
+                        .so
+                        .flash
+                        .as_ref()
+                        .map(|(m, t)| (m.as_str(), t.elapsed().as_secs_f32())),
+                    may_pin: match channel.as_ref().and_then(|c| c.guild_id.as_ref()) {
+                        Some(g) => self.may(g, 51),
+                        None => true,
+                    },
                 };
                 let mut area = egui::ScrollArea::vertical()
                     .id_source(("messages", &channel_id))
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(view.jump.is_none())
                     .auto_shrink([false, false]);
                 if std::mem::take(&mut self.jump_bottom) {
                     area = area.vertical_scroll_offset(1.0e9);
@@ -2949,6 +3038,26 @@ impl App {
                 let out = area.show(ui, |ui| {
                     action = message_list(ui, &view, entry, &mut self.edit_text, lookup);
                 });
+                let landed = ui.data_mut(|d| {
+                    let k = egui::Id::new("jump_landed");
+                    let n = d.get_temp::<u32>(k);
+                    d.remove::<u32>(k);
+                    n.is_some()
+                });
+                self.under_header(ui);
+                if landed {
+                    // aim for a few frames: rows above can still change height
+                    let n = self.so.jump_frames + 1;
+                    self.so.jump_frames = n;
+                    if n >= 4 {
+                        self.so.jump_frames = 0;
+                        if let Some((_, m)) = self.so.jump.take() {
+                            self.so.flash = Some((m, Instant::now()));
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                let detached = entry.detached;
                 if let Some(last) = entry.list.iter().rev().find(|m| !m.pending) {
                     if self.seen.get(&channel_id) != Some(&last.id) {
                         self.seen.insert(channel_id.clone(), last.id.clone());
@@ -2960,7 +3069,7 @@ impl App {
                 let show = crate::anim::toggle(
                     ui.ctx(),
                     egui::Id::new("jump_pill"),
-                    from_bottom > 600.0,
+                    from_bottom > 600.0 || detached,
                     0.18,
                 );
                 if show > 0.01 {
@@ -3007,10 +3116,17 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.jump_bottom = true;
+                        if detached {
+                            present = true;
+                        } else {
+                            self.jump_bottom = true;
+                        }
                     }
                 }
             });
+        if present {
+            self.to_present(&channel_id);
+        }
 
         if let Some(a) = action {
             self.apply_action(a, ctx);
@@ -3107,6 +3223,10 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("fluxst_message_input")));
             }
             MsgAction::ShowUser(id) => self.pr.user_card = Some(id),
+            MsgAction::Jump(ch, id) => self.jump_to(&ch, &id),
+            MsgAction::Pin(ch, id, on) => self.set_pinned(&ch, &id, on),
+            MsgAction::Save(ch, id, on) => self.set_saved(&ch, &id, on),
+            MsgAction::MarkUnread(ch, id) => self.mark_unread(&ch, &id),
             MsgAction::Retry(channel_id, local_id) => {
                 let content = self
                     .messages
@@ -3155,6 +3275,16 @@ impl App {
             .and_then(|g| g.owner_id.clone())
             == me;
         let mut pick = 0;
+        let target = social::NotifTarget {
+            guild: Some(gid.clone()),
+            channel: None,
+        };
+        let muted = self.target_state(&target).0;
+        let mute_label = if muted {
+            "Unmute Server"
+        } else {
+            "Mute Server"
+        };
         let area = egui::Area::new(egui::Id::new("rail_menu_area"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -3166,6 +3296,13 @@ impl App {
                         ui.set_width(190.0);
                         if icons::menu_item(ui, &p, Icon::Check, "Mark As Read").clicked() {
                             pick = 1;
+                        }
+                        ui.separator();
+                        if icons::menu_item(ui, &p, Icon::BellOff, mute_label).clicked() {
+                            pick = 5;
+                        }
+                        if icons::menu_item(ui, &p, Icon::Bell, "Notification Settings").clicked() {
+                            pick = 6;
                         }
                         ui.separator();
                         if icons::menu_item(ui, &p, Icon::Gear, "Server Settings").clicked() {
@@ -3184,15 +3321,12 @@ impl App {
             });
         match pick {
             1 => {
-                if let Some(g) = self.guilds.iter().find(|g| g.id == gid) {
-                    for c in g.channels.iter().flatten() {
-                        self.unread.remove(&c.id);
-                        self.mentions.remove(&c.id);
-                    }
-                }
+                self.mark_guild_read(&gid);
             }
             2 => self.open_server_settings(gid.clone()),
             3 => ctx.copy_text(gid.clone()),
+            5 => self.set_mute(&target, !muted, None),
+            6 => self.so.notif = Some(target),
             4 => {
                 self.open_server_settings(gid.clone());
                 if let Some(ss) = self.server_settings.as_mut() {
@@ -3240,21 +3374,22 @@ impl App {
                         bottom: 6.0,
                     }))
                     .show_inside(ui, |ui| {
-                        let card =
-                            egui::Frame::none()
-                                .fill(p.bg_user)
-                                .rounding(8.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    self.voice_panel(ui);
-                                    self.user_area(ui);
-                                });
+                        let card = egui::Frame::none()
+                            .fill(p.bg_user)
+                            .rounding(8.0)
+                            .shadow(p.lift(2.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                self.voice_panel(ui);
+                                self.user_area(ui);
+                            });
                         ui.painter().rect_stroke(
                             card.response.rect.shrink(0.5),
                             8.0,
                             Stroke::new(1.0, p.divider),
                         );
+                        p.sheen(ui.painter(), card.response.rect, 8.0, p.bg_user);
                     });
                 self.server_rail(ui);
                 self.channel_sidebar(ui);
@@ -3277,8 +3412,25 @@ impl App {
             .resizable(false)
             .show_separator_line(false)
             .exact_width(72.0)
-            .frame(egui::Frame::none())
+            .frame(egui::Frame::none().fill(p.rail_fill()))
             .show_inside(ui, |ui| {
+                if p.depth > 0.0 {
+                    // the channel list sits in front of the servers
+                    let r = ui.max_rect();
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(r.right() - 7.0, r.top()),
+                        r.right_bottom(),
+                    );
+                    let k = (if p.light { 0.05 } else { 0.22 }) * p.depth;
+                    let base = p.rail_fill();
+                    crate::theme::gradient(
+                        ui.painter(),
+                        band,
+                        base,
+                        crate::theme::lerp(base, Color32::BLACK, k),
+                        false,
+                    );
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -3286,7 +3438,10 @@ impl App {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.add_space(4.0);
-                            let dm_unread = self.dms.iter().any(|c| self.unread.contains(&c.id));
+                            let dm_unread = self
+                                .dms
+                                .iter()
+                                .any(|c| self.unread.contains(&c.id) && !self.channel_muted(c));
                             let dm_pings: u32 = self
                                 .dms
                                 .iter()
@@ -3302,7 +3457,7 @@ impl App {
                                 None,
                                 logo.as_ref(),
                             );
-                            badge(ui, &p, home.1, dm_pings);
+                            badge(ui, &p, home.1, dm_pings + self.pending_requests());
                             if home.0 && self.selected_guild.is_some() {
                                 self.select_guild(None);
                             }
@@ -3313,11 +3468,10 @@ impl App {
                             ui.add_space(6.0);
                             let mut clicked = None;
                             for g in &self.guilds {
-                                let unread = g
-                                    .channels
-                                    .iter()
-                                    .flatten()
-                                    .any(|c| self.unread.contains(&c.id));
+                                let unread = !self.guild_muted(&g.id)
+                                    && g.channels.iter().flatten().any(|c| {
+                                        self.unread.contains(&c.id) && !self.channel_muted(c)
+                                    });
                                 let selected =
                                     self.selected_guild.as_deref() == Some(g.id.as_str());
                                 let icon = self.images.guild(&g.id, g.icon.as_deref(), 96);
@@ -3387,12 +3541,28 @@ impl App {
                     full.y_range(),
                     Stroke::new(1.0, p.divider),
                 );
+                if p.depth > 0.0 {
+                    // and the chat sits in front of the channel list
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(full.right() - 6.0, full.top()),
+                        egui::pos2(full.right(), full.bottom() + 200.0),
+                    );
+                    let k = (if p.light { 0.05 } else { 0.18 }) * p.depth;
+                    crate::theme::gradient(
+                        &ui.ctx().layer_painter(ui.layer_id()),
+                        band,
+                        p.bg_secondary,
+                        crate::theme::lerp(p.bg_secondary, Color32::BLACK, k),
+                        false,
+                    );
+                }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut open: Option<String> = None;
                 let mut dm_menu: Option<(String, u8)> = None;
                 let mut join_vc: Option<(String, String)> = None;
+                let mut fold: Option<String> = None;
                 let header = match &self.selected_guild {
-                    None => "Direct Messages".to_string(),
+                    None => "Home".to_string(),
                     Some(gid) => self
                         .guilds
                         .iter()
@@ -3440,6 +3610,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 match self.selected_guild.clone() {
                                     None => {
+                                        self.friends_row(ui);
                                         let mut dms: Vec<&Channel> = self.dms.iter().collect();
                                         dms.sort_by(|a, b| {
                                             snowflake_key(&b.last_message_id)
@@ -3455,7 +3626,8 @@ impl App {
                                             let title = self.channel_title(c);
                                             let selected = self.selected_channel.as_deref()
                                                 == Some(c.id.as_str());
-                                            let unread = self.unread.contains(&c.id);
+                                            let muted = self.channel_muted(c);
+                                            let unread = self.unread.contains(&c.id) && !muted;
                                             let first = c
                                                 .recipients
                                                 .first()
@@ -3500,8 +3672,12 @@ impl App {
                                             };
                                             let draft =
                                                 self.drafts.contains_key(&c.id) && !selected;
+                                            if muted && !selected {
+                                                ui.set_opacity(0.5);
+                                            }
                                             let row =
                                                 nav_row(ui, &p, &title, selected, unread, icon);
+                                            ui.set_opacity(1.0);
                                             if draft {
                                                 crate::icons::paint(
                                                     ui.painter(),
@@ -3525,6 +3701,28 @@ impl App {
                                                     .clicked()
                                                 {
                                                     dm_menu = Some((cid.clone(), 1));
+                                                    ui.close_menu();
+                                                }
+                                                if menu_item(
+                                                    ui,
+                                                    &p,
+                                                    Icon::BellOff,
+                                                    if muted { "Unmute" } else { "Mute" },
+                                                )
+                                                .clicked()
+                                                {
+                                                    dm_menu = Some((cid.clone(), 5));
+                                                    ui.close_menu();
+                                                }
+                                                if menu_item(
+                                                    ui,
+                                                    &p,
+                                                    Icon::Bell,
+                                                    "Notification Settings",
+                                                )
+                                                .clicked()
+                                                {
+                                                    dm_menu = Some((cid.clone(), 6));
                                                     ui.close_menu();
                                                 }
                                                 if is_group
@@ -3582,8 +3780,33 @@ impl App {
                                             .and_then(|g| g.channels.clone())
                                             .unwrap_or_default();
                                         for (category, list) in group_channels(&channels) {
+                                            let mut folded = false;
                                             if let Some(cat) = category {
                                                 ui.add_space(12.0);
+                                                folded = self.cfg.prefs.collapsed.contains(&cat.id);
+                                                let top = ui.cursor().min;
+                                                let hit = egui::Rect::from_min_size(
+                                                    top,
+                                                    Vec2::new(ui.available_width(), 20.0),
+                                                );
+                                                let resp = ui.interact(
+                                                    hit,
+                                                    egui::Id::new(("cat", &cat.id)),
+                                                    Sense::click(),
+                                                );
+                                                let h =
+                                                    crate::anim::hover(ui, resp.id, resp.hovered());
+                                                let ink = crate::theme::lerp(
+                                                    p.text_faint,
+                                                    p.text_chat,
+                                                    h,
+                                                );
+                                                if resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    fold = Some(cat.id.clone());
+                                                }
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 4.0;
                                                     ui.add_space(4.0);
@@ -3594,18 +3817,30 @@ impl App {
                                                     crate::icons::paint(
                                                         ui.painter(),
                                                         r,
-                                                        crate::icons::Icon::ChevronDown,
-                                                        p.text_faint,
+                                                        if folded {
+                                                            crate::icons::Icon::ChevronRight
+                                                        } else {
+                                                            crate::icons::Icon::ChevronDown
+                                                        },
+                                                        ink,
                                                     );
                                                     ui.label(
                                                         RichText::new(&cat.name)
                                                             .font(crate::fonts::bold(14.0))
-                                                            .color(p.text_faint),
+                                                            .color(ink),
                                                     );
                                                 });
                                                 ui.add_space(3.0);
                                             }
                                             for c in list {
+                                                // folded categories still show what needs you
+                                                if folded
+                                                    && self.selected_channel.as_ref() != Some(&c.id)
+                                                    && !(self.unread.contains(&c.id)
+                                                        && !self.channel_muted(c))
+                                                {
+                                                    continue;
+                                                }
                                                 if c.is_voice() {
                                                     let selected = self.selected_channel.as_deref()
                                                         == Some(c.id.as_str());
@@ -3636,7 +3871,11 @@ impl App {
                                                 }
                                                 let selected = self.selected_channel.as_deref()
                                                     == Some(c.id.as_str());
-                                                let unread = self.unread.contains(&c.id);
+                                                let muted = self.channel_muted(c);
+                                                let unread = self.unread.contains(&c.id) && !muted;
+                                                if muted && !selected {
+                                                    ui.set_opacity(0.45);
+                                                }
                                                 let row = nav_row(
                                                     ui,
                                                     &p,
@@ -3645,6 +3884,41 @@ impl App {
                                                     unread,
                                                     RowIcon::Glyph(crate::icons::Icon::Hash),
                                                 );
+                                                ui.set_opacity(1.0);
+                                                if unread && !selected {
+                                                    // the small white tab at the sidebar's edge
+                                                    let y = row.rect.center().y;
+                                                    let x = row.rect.left() - 8.0;
+                                                    ui.painter().rect_filled(
+                                                        egui::Rect::from_center_size(
+                                                            egui::pos2(x, y),
+                                                            Vec2::new(8.0, 8.0),
+                                                        ),
+                                                        4.0,
+                                                        p.text_primary,
+                                                    );
+                                                }
+                                                row.context_menu(|ui| {
+                                                    use crate::icons::{menu_item, Icon};
+                                                    ui.set_min_width(190.0);
+                                                    let mute = if muted {
+                                                        "Unmute Channel"
+                                                    } else {
+                                                        "Mute Channel"
+                                                    };
+                                                    for (k, icon, label) in [
+                                                        (1, Icon::Check, "Mark As Read"),
+                                                        (5, Icon::BellOff, mute),
+                                                        (6, Icon::Bell, "Notification Settings"),
+                                                        (3, Icon::Copy, "Copy Channel ID"),
+                                                    ] {
+                                                        if menu_item(ui, &p, icon, label).clicked()
+                                                        {
+                                                            dm_menu = Some((c.id.clone(), k));
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                });
                                                 row_badge(
                                                     ui,
                                                     &p,
@@ -3660,13 +3934,31 @@ impl App {
                                 }
                             });
                     });
+                if let Some(id) = fold {
+                    let c = &mut self.cfg.prefs.collapsed;
+                    if c.contains(&id) {
+                        c.retain(|x| x != &id);
+                    } else {
+                        c.push(id);
+                    }
+                    self.cfg.save();
+                }
                 if let Some(id) = open {
                     self.open_channel(id);
                 }
                 match dm_menu {
-                    Some((id, 1)) => {
-                        self.unread.remove(&id);
-                        self.mentions.remove(&id);
+                    Some((id, 1)) => self.mark_read(&id),
+                    Some((id, k @ (5 | 6))) => {
+                        let t = social::NotifTarget {
+                            guild: self.find_channel(&id).and_then(|c| c.guild_id.clone()),
+                            channel: Some(id),
+                        };
+                        if k == 5 {
+                            let on = self.target_state(&t).0;
+                            self.set_mute(&t, !on, None);
+                        } else {
+                            self.so.notif = Some(t);
+                        }
                     }
                     Some((id, 2)) => self.open_group_settings(&id),
                     Some((id, 3)) => ui.ctx().copy_text(id),
@@ -3944,6 +4236,8 @@ impl App {
                         .into_iter()
                         .map(Suggest::User)
                         .collect()
+                } else if let Some(q) = channel_query(&self.composer) {
+                    self.channel_candidates(&q)
                 } else if let Some(q) = crate::extras::emoji_query(&self.composer) {
                     crate::extras::emoji_suggestions(&q, &self.current_guild_emojis())
                 } else {
@@ -3973,10 +4267,10 @@ impl App {
                     });
                 }
                 if !candidates.is_empty() {
-                    let heading = if matches!(candidates[0], Suggest::User(_)) {
-                        "MEMBERS"
-                    } else {
-                        "EMOJI"
+                    let heading = match candidates[0] {
+                        Suggest::User(_) => "MEMBERS",
+                        Suggest::Channel(..) => "TEXT CHANNELS",
+                        _ => "EMOJI",
                     };
                     egui::Frame::none()
                         .fill(p.bg_secondary_alt)
@@ -4003,6 +4297,15 @@ impl App {
                                         let tex = self.images.user(&u.id, u.avatar.as_deref(), 64);
                                         paint_avatar(ui, icon, &u.id, u.name(), tex.as_ref());
                                         (u.name().to_string(), format!("@{}", u.username))
+                                    }
+                                    Suggest::Channel(_, name) => {
+                                        crate::icons::paint(
+                                            ui.painter(),
+                                            icon.shrink(2.0),
+                                            crate::icons::Icon::Hash,
+                                            p.text_muted,
+                                        );
+                                        (name.clone(), String::new())
                                     }
                                     Suggest::Emoji(glyph, code) => {
                                         crate::extras::paint_emoji(ui, &self.images, icon, glyph);
@@ -4046,6 +4349,7 @@ impl App {
                     if let Some(c) = candidates.get(idx) {
                         let insert = match c {
                             Suggest::User(u) => format!("@{} ", u.username),
+                            Suggest::Channel(_, name) => format!("#{name} "),
                             Suggest::Emoji(glyph, _) => format!("{glyph} "),
                             Suggest::Custom(e) => format!(":{}: ", e.name),
                         };
@@ -4085,6 +4389,7 @@ impl App {
                 let resp = egui::Frame::none()
                     .fill(p.bg_textarea)
                     .rounding(Rounding::same(8.0))
+                    .shadow(p.lift(1.6))
                     .stroke(Stroke::new(
                         1.0,
                         crate::theme::lerp(p.bg_textarea, p.text_primary, 0.05 + 0.07 * glow),
@@ -4380,15 +4685,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
-        if self.screen == Screen::Main
-            && !self.friends_asked
-            && self.me.is_some()
-            && self.demo.is_none()
-        {
-            self.friends_asked = true;
-            self.send(Cmd::FetchFriends);
-        }
         if self.screen == Screen::Main {
+            self.social_tick(ctx);
             self.shortcuts(ctx);
             self.paste_check(ctx);
             self.call_tick(ctx);
@@ -4649,12 +4947,19 @@ fn rail_button(
     let _ = color_id;
     let accent = p.brand;
     let fill = crate::theme::lerp(p.rail_item, accent, active);
+    if p.depth > 0.0 {
+        ui.painter().add(
+            p.lift(1.0 + 0.6 * active)
+                .as_shape(rect.shrink(0.5), rounding),
+        );
+    }
     if let Some(tex) = icon {
         egui::Image::new((tex.id(), rect.size()))
             .rounding(rounding)
             .paint_at(ui, rect);
     } else {
         ui.painter().rect_filled(rect, rounding, fill);
+        p.sheen(ui.painter(), rect, rounding * 0.9, fill);
         let fg = crate::theme::lerp(p.text_secondary, Color32::WHITE, active);
         ui.painter().text(
             rect.center(),
@@ -4710,7 +5015,7 @@ fn badge(ui: &egui::Ui, p: &Palette, rect: egui::Rect, count: u32) {
         pill.expand(2.5),
         11.0,
         p.danger,
-        Stroke::new(3.0, p.bg_secondary),
+        Stroke::new(3.0, p.rail_fill()),
     );
     ui.painter()
         .galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
@@ -4764,6 +5069,9 @@ fn nav_row(
     let sel = crate::anim::toggle(ui.ctx(), resp.id.with("sel"), selected, 0.16);
     if sel > 0.0 {
         painter.rect_filled(rect, 6.0, crate::theme::fade(p.selected, sel));
+        if sel > 0.9 {
+            p.sheen(&painter, rect, 6.0, p.selected);
+        }
     }
     if h > 0.0 && !selected {
         painter.rect_filled(rect, 6.0, crate::theme::fade(p.hover, h));
@@ -4931,6 +5239,15 @@ fn mentions_user(content: &str, user_id: &str) -> bool {
 }
 
 /// If the message box ends in "@something", return "something" (lowercased).
+fn channel_query(text: &str) -> Option<String> {
+    if text.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let q = text.rsplit(char::is_whitespace).next()?.strip_prefix('#')?;
+    // a lone # is usually the start of a heading
+    (!q.is_empty() && !q.contains('#') && q.len() <= 48).then(|| q.to_lowercase())
+}
+
 fn mention_query(text: &str) -> Option<String> {
     if text.is_empty() || text.ends_with(char::is_whitespace) {
         return None;
@@ -4990,6 +5307,23 @@ struct ListView<'a> {
     group: Option<Channel>,
     /// draw a "NEW" divider before the first message after this id
     new_after: Option<u64>,
+    /// role colours
+    colors: &'a HashMap<String, Color32>,
+    saved: &'a HashSet<String>,
+    /// message to scroll to
+    jump: Option<&'a str>,
+    /// message that was just jumped to, and how long ago
+    flash: Option<(&'a str, f32)>,
+    may_pin: bool,
+}
+
+impl ListView<'_> {
+    fn name_color(&self, id: &str) -> Color32 {
+        self.colors
+            .get(id)
+            .copied()
+            .unwrap_or(self.pal.text_primary)
+    }
 }
 
 /// What the audio player is doing, for drawing voice messages.
@@ -5093,6 +5427,10 @@ fn message_list(
     ui.data_mut(|d| d.remove::<(String, egui::Rect)>(tb_id));
     let pointer = ui.ctx().pointer_hover_pos();
     let clip = ui.clip_rect();
+    if ui.input(|i| i.any_touches() && i.pointer.primary_down()) {
+        // keep looking, so a long press is noticed while the finger is still
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
+    }
 
     let mut prev: Option<&Message> = None;
     let base_opacity = ui.opacity();
@@ -5214,18 +5552,30 @@ fn message_list(
                         }
                         let color = rid
                             .as_ref()
-                            .map(|(id, _)| name_color(id, p))
+                            .map(|(id, _)| v.name_color(id))
                             .unwrap_or(p.text_secondary);
                         ui.label(
                             RichText::new(format!("@{}", r.author))
                                 .font(crate::fonts::bold(12.5))
                                 .color(color),
                         );
-                        ui.label(
-                            RichText::new(truncate(&r.snippet.replace('\n', " "), 90))
-                                .size(12.5)
-                                .color(p.text_muted),
+                        let snip = ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate(&r.snippet.replace('\n', " "), 90))
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            )
+                            .sense(Sense::click()),
                         );
+                        if let Some(rid) = &r.id {
+                            if snip
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Go to this message")
+                                .clicked()
+                            {
+                                action = Some(MsgAction::Jump(channel_id.into(), rid.clone()));
+                            }
+                        }
                     });
                 }
                 // name + time
@@ -5243,7 +5593,7 @@ fn message_list(
                             egui::Label::new(
                                 RichText::new(m.author_name())
                                     .font(crate::fonts::medium(16.0))
-                                    .color(name_color(&m.author.id, p)),
+                                    .color(v.name_color(&m.author.id)),
                             )
                             .sense(Sense::click()),
                         );
@@ -5254,7 +5604,7 @@ fn message_list(
                                     egui::pos2(r.left(), r.bottom() - 1.0),
                                     egui::pos2(r.right(), r.bottom() - 1.0),
                                 ],
-                                Stroke::new(1.0, name_color(&m.author.id, p)),
+                                Stroke::new(1.0, v.name_color(&m.author.id)),
                             );
                         }
                         if name
@@ -5449,6 +5799,27 @@ fn message_list(
             ui.painter()
                 .set(bg, Shape::rect_filled(full, 0.0, p.hover_chat));
         }
+        if v.jump == Some(m.id.as_str()) {
+            ui.scroll_to_rect_animation(
+                full,
+                Some(egui::Align::Center),
+                egui::style::ScrollAnimation::none(),
+            );
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("jump_landed"), 1u32));
+        }
+        // the message you jumped to glows for a moment
+        if let Some((_, t)) = v.flash.filter(|(id, t)| *id == m.id && *t < 2.4) {
+            let k = 1.0 - ((t - 1.0) / 1.4).clamp(0.0, 1.0);
+            ui.painter().set(
+                bg,
+                Shape::rect_filled(
+                    full,
+                    0.0,
+                    crate::theme::lerp(p.bg_primary, p.brand, 0.26 * k),
+                ),
+            );
+            ui.ctx().request_repaint();
+        }
         // grouped messages show their time in the gutter on hover
         if grouped && hovered_row && avatars {
             ui.painter().text(
@@ -5460,10 +5831,54 @@ fn message_list(
             );
         }
 
-        if let Some(rr) = row_resp {
-            rr.context_menu(|ui| {
-                message_menu(ui, v, channel_id, m, mine, &mut action);
-            });
+        // The message menu. Selectable text keeps clicks for itself, so egui's own
+        // context menu never opens on the words; this looks at the row instead.
+        let menu_key = egui::Id::new("msg_menu");
+        let held = row_resp.map_or(false, |r| r.secondary_clicked());
+        let at = ui.input(|i| {
+            // a finger resting on the message, on touch screens
+            let long = i.any_touches()
+                && i.pointer.primary_down()
+                && i.pointer.could_any_button_be_click()
+                && i.pointer
+                    .press_start_time()
+                    .map_or(false, |t| i.time - t > 0.55);
+            let hit = i.pointer.secondary_clicked() || held || long;
+            i.pointer
+                .interact_pos()
+                .filter(|q| hit && full.contains(*q) && clip.contains(*q))
+        });
+        if let Some(at) = at {
+            if !other_bar && ui.rect_contains_pointer(full) {
+                ui.data_mut(|d| d.insert_temp(menu_key, (m.id.clone(), at)));
+            }
+        }
+        let open: Option<(String, egui::Pos2)> = ui.data(|d| d.get_temp(menu_key));
+        if let Some((_, pos)) = open.filter(|(id, _)| id == &m.id) {
+            let area = egui::Area::new(menu_key)
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .constrain(true)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(p.bg_secondary_alt)
+                        .rounding(Rounding::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(220.0);
+                            message_menu(ui, v, channel_id, m, mine, &mut action);
+                        });
+                });
+            let outside = at.is_none()
+                && ui.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .map_or(false, |q| !area.response.rect.contains(q))
+                });
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if action.is_some() || outside || esc {
+                ui.data_mut(|d| d.remove::<(String, egui::Pos2)>(menu_key));
+            }
         }
 
         if hovered_row && !m.pending && !m.failed && !is_editing {
@@ -5742,6 +6157,7 @@ fn voice_card(
     };
     egui::Frame::none()
         .fill(p.card)
+        .shadow(p.lift(1.0))
         .stroke(Stroke::new(1.0, p.border))
         .rounding(8.0)
         .inner_margin(Margin::symmetric(10.0, 8.0))
@@ -5875,6 +6291,7 @@ fn voice_card(
 fn file_card(ui: &mut egui::Ui, p: &Palette, filename: &str, size: u64, url: &str) {
     egui::Frame::none()
         .fill(p.card)
+        .shadow(p.lift(1.0))
         .stroke(Stroke::new(1.0, p.border))
         .rounding(8.0)
         .inner_margin(Margin::same(12.0))
@@ -5934,6 +6351,7 @@ fn file_card(ui: &mut egui::Ui, p: &Palette, filename: &str, size: u64, url: &st
 fn embed_card(ui: &mut egui::Ui, p: &Palette, images: &Images, e: &crate::model::Embed) {
     let r = egui::Frame::none()
         .fill(p.card)
+        .shadow(p.lift(1.0))
         .stroke(Stroke::new(1.0, p.border))
         .rounding(8.0)
         .inner_margin(Margin {
@@ -6057,6 +6475,30 @@ fn message_menu(
             v.guild, channel_id, m.id
         )));
         ui.close_menu();
+    }
+    if !m.pending && !m.failed {
+        if v.may_pin {
+            let on = m.pinned == Some(true);
+            let label = if on { "Unpin Message" } else { "Pin Message" };
+            if menu_item(ui, p, Icon::Pin, label).clicked() {
+                *action = Some(MsgAction::Pin(channel_id.into(), m.id.clone(), !on));
+                ui.close_menu();
+            }
+        }
+        let on = v.saved.contains(&m.id);
+        let label = if on {
+            "Remove From Saved"
+        } else {
+            "Save Message"
+        };
+        if menu_item(ui, p, Icon::Bookmark, label).clicked() {
+            *action = Some(MsgAction::Save(channel_id.into(), m.id.clone(), !on));
+            ui.close_menu();
+        }
+        if menu_item(ui, p, Icon::Bell, "Mark Unread").clicked() {
+            *action = Some(MsgAction::MarkUnread(channel_id.into(), m.id.clone()));
+            ui.close_menu();
+        }
     }
     if menu_item(ui, p, Icon::User, "View Profile").clicked() {
         *action = Some(MsgAction::ShowUser(m.author.id.clone()));

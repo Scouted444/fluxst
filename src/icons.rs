@@ -19,6 +19,7 @@ pub enum Icon {
     File,
     Image,
     ChevronDown,
+    ChevronRight,
     User,
     Users,
     Search,
@@ -47,6 +48,12 @@ pub enum Icon {
     PhoneOff,
     Video,
     Headphones,
+    Tray,
+    BellOff,
+    Bookmark,
+    At,
+    UserPlus,
+    Block,
     MicOff,
     SpeakerOff,
     Back,
@@ -63,6 +70,7 @@ fn glyph(icon: Icon) -> (char, bool) {
         Icon::Check => (0xe182, true),
         Icon::Hash => (0xe2a2, true),
         Icon::ChevronDown => (0xe136, true),
+        Icon::ChevronRight => (0xe13a, true),
         Icon::Back => (0xe138, true),
         Icon::Search => (0xe30c, true),
         Icon::Download => (0xe20c, true),
@@ -82,6 +90,12 @@ fn glyph(icon: Icon) -> (char, bool) {
         Icon::Paint => (0xe6c8, false),
         Icon::Lock => (0xe308, false),
         Icon::Bell => (0xe0ce, false),
+        Icon::Tray => (0xe4aa, false),
+        Icon::BellOff => (0xe0d4, false),
+        Icon::Bookmark => (0xe0ea, false),
+        Icon::At => (0xe0ac, false),
+        Icon::UserPlus => (0xe4d0, false),
+        Icon::Block => (0xe3de, false),
         Icon::Info => (0xe2ce, false),
         Icon::Gauge => (0xe628, false),
         Icon::Chat => (0xe168, false),
@@ -196,7 +210,7 @@ fn menu_row(
 ) -> egui::Response {
     ui.spacing_mut().item_spacing.y = 1.0;
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(196.0), 30.0),
+        Vec2::new(ui.available_width().clamp(196.0, 230.0), 30.0),
         Sense::click(),
     );
     let on = resp.hovered();

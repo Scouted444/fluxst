@@ -19,6 +19,8 @@ pub enum Suggest {
     User(User),
     Emoji(&'static str, &'static str),
     Custom(CustomEmoji),
+    /// channel id, name
+    Channel(String, String),
 }
 
 #[derive(Default)]
@@ -1004,6 +1006,7 @@ impl App {
                     let mut settings = false;
                     let mut leave = false;
                     let mut copy_id = false;
+                    let mut notif = false;
                     let area = egui::Area::new(egui::Id::new("fluxst_server_menu"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(rect.left_bottom() + Vec2::new(-170.0, 6.0))
@@ -1021,6 +1024,13 @@ impl App {
                                     settings =
                                         icons::menu_item(ui, &p, Icon::Gear, "Server Settings")
                                             .clicked();
+                                    notif = icons::menu_item(
+                                        ui,
+                                        &p,
+                                        Icon::Bell,
+                                        "Notification Settings",
+                                    )
+                                    .clicked();
                                     ui.separator();
                                     copy_id =
                                         icons::menu_item(ui, &p, Icon::Copy, "Copy Server ID")
@@ -1049,6 +1059,12 @@ impl App {
                         self.ex.new_channel = Some(String::new());
                     }
                     if let Some(gid) = self.selected_guild.clone() {
+                        if notif {
+                            self.so.notif = Some(crate::app::social::NotifTarget {
+                                guild: Some(gid.clone()),
+                                channel: None,
+                            });
+                        }
                         if copy_id {
                             ui.ctx().copy_text(gid.clone());
                         }
@@ -1067,6 +1083,7 @@ impl App {
                         || settings
                         || leave
                         || copy_id
+                        || notif
                         || (area.response.clicked_elsewhere() && !resp.clicked())
                     {
                         self.ex.server_menu = false;
